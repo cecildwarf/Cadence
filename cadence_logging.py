@@ -240,11 +240,33 @@ def read_job_log(data_dir: str, job_id: str, max_lines: int = 500) -> list[dict]
     return events[-max_lines:]
 
 
+def short_error(message: str) -> str:
+    """A ≤5-word plain summary of an error, for the main page.
+
+    The head of the message is the summary: error messages are
+    written "What failed (details): exception", so cutting at the
+    first " (" or ": " leaves the plain part — "Metadata lookup
+    failed" (3 words), "Build failed" (2) — and anything longer is
+    capped at five words. The full message stays in the Logs tab,
+    where the detail belongs.
+    """
+    text = (message or "").strip()
+    head = text
+    for marker in (" (", ": "):
+        idx = head.find(marker)
+        if idx > 0:
+            head = head[:idx]
+            break
+    words = head.split()
+    return " ".join(words[:5]) if words else "Something failed"
+
+
 def last_errors(data_dir: str, limit: int = 10) -> list[dict]:
     """Most recent ERROR events from the global log, for the home page.
 
     Parses the tail of app.log's JSONL sibling if present; falls back
-    to scanning the text log for ERROR lines.
+    to scanning the text log for ERROR lines. Each record also
+    carries ``short`` — the ≤5-word summary for the main-page banner.
     """
     d = log_dir(data_dir)
     errors: list[dict] = []
@@ -271,7 +293,10 @@ def last_errors(data_dir: str, limit: int = 10) -> list[dict]:
         if len(errors) >= limit:
             break
     errors.sort(key=lambda r: r.get("ts_utc", ""), reverse=True)
-    return errors[:limit]
+    errors = errors[:limit]
+    for rec in errors:
+        rec["short"] = short_error(rec.get("message", ""))
+    return errors
 
 
 # ---------------------------------------------------------------------------

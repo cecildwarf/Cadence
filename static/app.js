@@ -86,7 +86,7 @@
     if (name === "review") loadReview();
     if (name === "cleanup") loadCleanup();
     if (name === "jobs") loadJobs();
-    if (name === "logs") loadLogList();
+    if (name === "logs") { loadLogList(); loadRecentErrors(); }
     if (name === "settings") loadSettings();
   }
 
@@ -127,12 +127,41 @@
       : "";
     const rbtn = $("banner-review-btn");
     if (rbtn) rbtn.addEventListener("click", () => showTab("review"));
+    // Main-page errors stay short: a ≤5-word summary (the server
+    // computes it) that says what's wrong at a glance. The full
+    // error and everything needed to fix it live in the Logs tab —
+    // tap the banner to open it.
     const { data: le } = await api("/api/logs/last-errors");
     const errors = (le && le.errors) || [];
-    $("last-error-banner").innerHTML = errors.length
-      ? '<div class="banner error"><strong>⛔ Last error:</strong> '
-        + esc(errors[0].message) + ' <em>(job ' + esc(errors[0].job_id || "?")
-        + ', ' + esc(errors[0].ts_local || "") + ")</em> — see Logs.</div>"
+    const leb = $("last-error-banner");
+    if (errors.length) {
+      leb.innerHTML = '<div class="banner error" role="button" tabindex="0" id="last-error-short">'
+        + "<strong>⛔ " + esc(errors[0].short || "Something failed") + "</strong>"
+        + " — tap for details in Logs.</div>";
+      const openLogs = () => showTab("logs");
+      $("last-error-short").addEventListener("click", openLogs);
+      $("last-error-short").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLogs(); }
+      });
+    } else {
+      leb.innerHTML = "";
+    }
+  }
+
+  // Recent errors live in the Logs tab, not as a banner on the
+  // main page — a stale error should not sit at the top of every
+  // screen once the underlying problem is fixed.
+  async function loadRecentErrors() {
+    const { data } = await api("/api/logs/last-errors");
+    const errors = (data && data.errors) || [];
+    const box = $("recent-errors");
+    if (!box) return;
+    box.innerHTML = errors.length
+      ? '<h3>Recent errors</h3><div class="banner error"><ul>'
+        + errors.map((e) => "<li><strong>" + esc(e.short || "Something failed") + "</strong><br>"
+          + esc(e.message) + " <em>(job "
+          + esc(e.job_id || "?") + ", " + esc(e.ts_local || "") + ")</em></li>").join("")
+        + "</ul></div>"
       : "";
   }
 
@@ -401,6 +430,7 @@
     $("f-series-pos").value = m.series_position || ""; $("f-year").value = m.year || "";
     $("f-genre").value = m.genre || ""; $("f-asin").value = m.asin || "";
     $("f-desc").value = m.description || ""; $("asin").value = m.asin || "";
+    markMissingFields();
     const cover = $("cover-preview");
     if (m.cover_url) { cover.src = m.cover_url; cover.classList.remove("hidden"); $("cover-msg").textContent = "Cover will be embedded in the .m4b."; }
     else { cover.classList.add("hidden"); $("cover-msg").textContent = ""; }
@@ -414,6 +444,19 @@
     $("rename-book-btn").title = hasChapters ? "" : "No chapter list in the metadata for this book — use the numbered rename.";
     $("text-job-log").href = "/logs/" + j.id + "/text";
     if (j.status === "building" || j.status === "queued") startPolling(); else stopPolling();
+  }
+
+  // Blank metadata fields are highlighted, so missing info (a
+  // series that never came back from the lookup, say) is spotted
+  // at a glance instead of found by scrolling. Re-checked whenever
+  // the job renders and as the user types.
+  const METADATA_FIELDS = ["f-title", "f-author", "f-narrator", "f-series",
+    "f-series-pos", "f-year", "f-genre", "f-asin", "f-desc"];
+  function markMissingFields() {
+    METADATA_FIELDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.toggle("field-missing", !el.value.trim());
+    });
   }
 
   // Confidence summary, above the file list: the green HIGH badge
@@ -481,6 +524,9 @@
         }
       });
       li.querySelector(".chapter-title").addEventListener("change", (e) => { f.chapter_title = e.target.value; });
+      li.querySelector(".chapter-title").addEventListener("input", (e) => {
+        e.target.classList.toggle("field-missing", !e.target.value.trim());
+      });
       li.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", String(idx)); li.classList.add("dragging"); });
       li.addEventListener("dragend", () => li.classList.remove("dragging"));
       li.addEventListener("dragover", (e) => e.preventDefault());
@@ -666,6 +712,12 @@
   $("download-job-log").addEventListener("click", () => {
     if (!currentJob) return;
     window.location = "/api/jobs/" + currentJob.id + "/log?download=1";
+  });
+  // Live missing-field highlight as metadata is typed.
+  $("tab-job").addEventListener("input", (e) => {
+    if (METADATA_FIELDS.includes(e.target.id)) {
+      e.target.classList.toggle("field-missing", !e.target.value.trim());
+    }
   });
 
   /* --- Queue tab --- */

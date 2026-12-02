@@ -57,6 +57,14 @@ nav.tabs button { flex: 1 0 auto; white-space: nowrap; }
 .banner.error { background: #3a1d1b; border-color: var(--err); color: #ffd2cf; }
 .banner.warn { background: #332a15; border-color: var(--warn); color: #ffe1a1; }
 .banner.ok { background: #173324; border-color: var(--ok); color: #b9e8c9; }
+/* A metadata / chapter-title field with nothing in it stands out,
+   so missing info is spotted at a glance instead of found by
+   scrolling. Same amber as the warning banner. */
+input.field-missing, textarea.field-missing {
+  border-color: var(--warn);
+  background: #332a15;
+  box-shadow: 0 0 0 1px var(--warn);
+}
 .hidden { display: none !important; }
 /* File / job lists */
 ul.clean { list-style: none; margin: 0; padding: 0; }
