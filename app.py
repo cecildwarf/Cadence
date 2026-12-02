@@ -1220,6 +1220,15 @@ def _create_job_record(folder: str) -> tuple[dict, str]:
             f"No audio files found in {folder}. "
             f"Check the folder contains mp3/m4a/m4b/flac files.")
     result = auto_sort(files)
+    # Default chapter title: "Chapter 1", "Chapter 2", ... by
+    # confirmed position. The title is only the .m4b chapter label
+    # Plex shows — it plays no part in sorting — and the filename
+    # stem ("Fyre D01 T01") is a poor label. Bulk rename or a
+    # per-file edit can change it later; resort keeps it.
+    for i, entry in enumerate(result["ordered"], start=1):
+        entry.setdefault(
+            "chapter_title",
+            chapters_mod.numbered_title(i, len(result["ordered"])))
     for entry in result["ordered"]:
         flog.log_info(job_id, "sort",
                       f"Auto-sort #{entry['guessed_position']}: {entry['name']} — "

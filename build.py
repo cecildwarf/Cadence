@@ -169,10 +169,9 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
     sample_rate = str(files[0].get("sample_rate") or 44100)
 
     chapters = [{
-        "title": f.get("chapter_title") or os.path.splitext(
-            os.path.basename(f["path"]))[0],
+        "title": f.get("chapter_title") or f"Chapter {i + 1}",
         "duration": float(f["duration"]),
-    } for f in files]
+    } for i, f in enumerate(files)]
 
     tmp_meta = os.path.join(temp_dir, "ffmetadata.txt")
     tmp_list = os.path.join(temp_dir, "concat.txt")

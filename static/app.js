@@ -430,7 +430,7 @@
         + "<div><span class='badge " + esc(f.confidence || "low") + "'>" + esc((f.confidence || "low").toUpperCase()) + "</span>"
         + "<span class='meta-line'>" + esc(f.reason || "") + "</span></div>"
         + (f.outcome && f.outcome.indexOf("FAILED") !== -1 ? "<div class='banner error'>" + esc(f.outcome) + "</div>" : "")
-        + "<label>Chapter title <input class='chapter-title' value='" + esc(f.chapter_title || f.name.replace(/\.[^.]+$/, "")) + "'></label></div>"
+        + "<label>Chapter title <input class='chapter-title' value='" + esc(f.chapter_title || "Chapter " + (idx + 1)) + "'></label></div>"
         + "<div class='file-controls'>"
         + "<button class='secondary' data-act='up' aria-label='Move up'>↑</button>"
         + "<button class='secondary' data-act='down' aria-label='Move down'>↓</button>"
@@ -540,7 +540,7 @@
     pendingRenameMode = mode;
     $("rename-preview-title").textContent = mode === "metadata"
       ? "New titles from the book's chapters — check the order, then apply"
-      : "New titles Chapter 01, 02, … — check the order, then apply";
+      : "New titles Chapter 1, 2, … — check the order, then apply";
     $("rename-preview-note").textContent = data.warnings && data.warnings.length
       ? data.warnings.join(" ") : "";
     $("rename-preview-list").innerHTML = data.preview.map((p) =>

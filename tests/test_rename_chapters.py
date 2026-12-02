@@ -82,11 +82,11 @@ def test_numbered_preview_does_not_change_job(client):
     assert resp.status_code == 200, resp.get_data(as_text=True)
     body = resp.get_json()
     assert [p["new"] for p in body["preview"]] == [
-        "Chapter 01", "Chapter 02", "Chapter 03"]
+        "Chapter 1", "Chapter 2", "Chapter 3"]
     assert body["preview"][0]["file"] == "Fyre D01 T01.mp3"
-    # Dry run only: the saved job is untouched.
+    # Dry run only: the saved job keeps its creation defaults.
     saved = c.get(f"/api/jobs/{job['id']}").get_json()["job"]
-    assert _titles(saved) == [None, None, None]
+    assert _titles(saved) == ["Chapter 1", "Chapter 2", "Chapter 3"]
 
 
 def test_numbered_apply_writes_titles(client):
@@ -96,16 +96,22 @@ def test_numbered_apply_writes_titles(client):
                   json={"mode": "numbered", "apply": True})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert _titles(resp.get_json()["job"]) == [
-        "Chapter 01", "Chapter 02", "Chapter 03"]
+        "Chapter 1", "Chapter 2", "Chapter 3"]
     saved = c.get(f"/api/jobs/{job['id']}").get_json()["job"]
-    assert _titles(saved) == ["Chapter 01", "Chapter 02", "Chapter 03"]
+    assert _titles(saved) == ["Chapter 1", "Chapter 2", "Chapter 3"]
 
 
-def test_numbered_width_grows_past_99_files():
+def test_numbered_titles_are_plain_numbers_not_padded():
     files = [{"name": f"f{i:03d}.mp3", "duration": 1.0} for i in range(150)]
     planned, _ = chapters_mod.plan_rename(files, [], "numbered")
-    assert planned[0]["new"] == "Chapter 001"
+    assert planned[0]["new"] == "Chapter 1"
     assert planned[149]["new"] == "Chapter 150"
+
+
+def test_job_creation_defaults_titles_to_chapter_numbers(client):
+    c, _tmp = client
+    job = _make_job(c)
+    assert _titles(job) == ["Chapter 1", "Chapter 2", "Chapter 3"]
 
 
 # --- metadata mode ----------------------------------------------------

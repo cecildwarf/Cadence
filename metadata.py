@@ -13,10 +13,20 @@ Primary source: https://api.audnex.us/books/<ASIN>
   e.g. https://api.audnex.us/books/B00BW9HUF6 (Fyre)
 Returns title, authors, narrators, description, series name /
 position, genres, release year, cover URL (image), runtime
-(``runtimeLengthMin``), chapters (when present), ASIN, etc.
-Note the book endpoint does not always carry a series — for
-Fyre it returns ``series: null`` — and it returned no chapters
-for that book either. Those fields stay manual when absent.
+(``runtimeLengthMin``), ASIN, etc.
+Two fields need a second look, because the obvious place is
+empty for real books:
+* Series: the book record's ``series`` list is null for Fyre
+  (and Flyte), but ``seriesPrimary`` carries it —
+  {"name": "Septimus Heap", "position": "7"} — so normalise
+  reads that when ``series`` is empty.
+* Chapters: the book record carries no chapter list at all.
+  They live on ``GET /books/<ASIN>/chapters`` — 54 chapters
+  for Fyre, with real titles ("Prologue: Harbinger",
+  "1: What Lies Beneath", ...) and start offsets, no auth
+  needed. fetch/search call it when the book has no chapters.
+  (The bare ``/chapters/<ASIN>`` route 404s — it is not a
+  public route.)
 
 Fallback search: ``GET /books/search?q=<title> <author>`` and
 take the first match (verified live 2026-12-02: ``q=Fyre Angie
@@ -147,6 +157,23 @@ def _chapter_seconds(ch: dict) -> tuple[float, float]:
     return start, length
 
 
+def _fetch_chapters(asin: str, api_url: str) -> list:
+    """Chapters live on ``GET /books/<ASIN>/chapters``, not in the
+    book record. Best-effort: any failure (404, timeout, bad JSON)
+    just means no chapter list — never an error for the caller."""
+    try:
+        resp = requests.get(f"{api_url.rstrip('/')}/books/{asin}/chapters",
+                            timeout=TIMEOUT,
+                            headers={"Accept": "application/json"})
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        chapters = data.get("chapters") if isinstance(data, dict) else None
+        return chapters if isinstance(chapters, list) else []
+    except Exception:
+        return []
+
+
 def normalise(book: dict) -> dict:
     """Flatten one audnexus book object into Cadence's metadata shape."""
     series_name, series_pos = "", ""
@@ -155,6 +182,13 @@ def normalise(book: dict) -> dict:
         first = series[0] if isinstance(series[0], dict) else {}
         series_name = first.get("name", "") or ""
         series_pos = str(first.get("position", "") or "")
+    if not series_name:
+        # The series list is null for real books (Fyre, Flyte),
+        # but seriesPrimary carries the same facts.
+        primary = book.get("seriesPrimary") or {}
+        if isinstance(primary, dict):
+            series_name = primary.get("name", "") or ""
+            series_pos = str(primary.get("position", "") or "")
 
     year = ""
     for key in ("releaseDate", "publicationDate", "publishedDate"):
@@ -223,6 +257,8 @@ def fetch_by_asin(asin: str, api_url: str = DEFAULT_API_URL) -> dict:
     data = resp.json()
     if not data or not data.get("title"):
         raise ValueError(f"audnexus: empty/incomplete response for ASIN {asin}")
+    if not data.get("chapters"):
+        data["chapters"] = _fetch_chapters(asin, api_url)
     result = normalise(data)
     result["asin"] = asin
     return result
@@ -247,7 +283,11 @@ def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL) -> dict
     if isinstance(data, list):
         if not data:
             raise ValueError(f"audnexus: no match for title '{title}'")
-        return normalise(data[0])
-    if isinstance(data, dict) and data.get("title"):
-        return normalise(data)
-    raise ValueError(f"audnexus: no match for title '{title}'")
+        book = data[0]
+    elif isinstance(data, dict) and data.get("title"):
+        book = data
+    else:
+        raise ValueError(f"audnexus: no match for title '{title}'")
+    if not book.get("chapters") and book.get("asin"):
+        book["chapters"] = _fetch_chapters(book["asin"], api_url)
+    return normalise(book)

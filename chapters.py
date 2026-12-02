@@ -15,9 +15,9 @@ verify (files must be in the right order first — a rename
 trusts the current order) and only then apply it.
 
 Modes:
-  "numbered" — "Chapter 01", "Chapter 02", ... zero-padded to
-      the width the book needs (2 digits up to 99 files, 3 for
-      100+). Always available.
+  "numbered" — "Chapter 1", "Chapter 2", ... plain numbers, no
+      padding. Always available. This is also the default title
+      a file gets when a job is created (see app.py).
   "metadata" — real chapter titles from the audnexus chapter
       list, mapped by time: each file gets the title of the book
       chapter it starts in (cumulative file durations vs the
@@ -35,9 +35,10 @@ from __future__ import annotations
 
 
 def numbered_title(index: int, total: int) -> str:
-    """'Chapter 01' — zero-padded to the width the book needs."""
-    width = max(2, len(str(total)))
-    return f"Chapter {index:0{width}d}"
+    """'Chapter 1', 'Chapter 2', ... — plain numbers, no padding.
+    Plex lists chapters in time order, so padding buys nothing,
+    and 'Chapter 001' reads worse than 'Chapter 1'."""
+    return f"Chapter {index}"
 
 
 def _usable_chapters(chapters: list[dict]) -> list[dict]:
