@@ -10,6 +10,12 @@ Bulk queueing creates ONE queue entry per book/folder, and the
 queue runner builds them ONE AT A TIME (small home servers
 should never run ffmpeg jobs in parallel).
 
+A folder with an active job — waiting for order review, queued,
+building, or waiting for health review — is never queued a second
+time, on any entry point; the attempt is refused with "Already
+queued". Terminal jobs (done / failed / cancelled / rejected) do
+not block a re-queue.
+
 Progress is REAL, derived from actual stages:
   scanning   0-10%   metadata 10-20%   sorting 20-30%
   converting 30-90%   (ffmpeg out_time_ms / total duration)

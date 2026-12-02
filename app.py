@@ -1207,6 +1207,59 @@ def _resolve_source_path(value: str) -> str | None:
     return _safe_join(SETTINGS.get("inbox_dir", ""), value)
 
 
+# Statuses where a job still owns its folder: it is waiting for
+# order review, queued, building, or built and waiting for a health
+# decision. A second job for the same folder in any of these states
+# would build the same files twice — same output, sources moved
+# twice. Terminal states (done / failed / cancelled / rejected) do
+# NOT block a re-queue: a failed book must be retryable, and a
+# cleared one is gone entirely.
+ACTIVE_JOB_STATUSES = {"created", "queued", "building", "needs_health_review"}
+
+_STATUS_WORDS = {
+    "created": "waiting for order review",
+    "queued": "already queued",
+    "building": "already building",
+    "needs_health_review": "waiting for health review",
+}
+
+
+def _active_job_for_folder(folder: str) -> dict | None:
+    """The active job (if any) already owning this folder, matched
+    on the resolved absolute path — so queueing the same folder
+    from Browse, from "Queue all", or by tapping twice can never
+    create a second job for it."""
+    want = os.path.normpath(folder)
+    for job in list_jobs():
+        if job.get("status") in ACTIVE_JOB_STATUSES and \
+                os.path.normpath(job.get("folder") or "") == want:
+            return job
+    return None
+
+
+def _active_job_for_file(path: str) -> dict | None:
+    """The active job (if any) already containing this exact file —
+    either a single-file job for it, or a folder job whose file
+    list includes it."""
+    want = os.path.normpath(path)
+    for job in list_jobs():
+        if job.get("status") not in ACTIVE_JOB_STATUSES:
+            continue
+        for entry in job.get("files") or []:
+            if os.path.normpath(entry.get("path") or "") == want:
+                return job
+    return None
+
+
+def _duplicate_message(job: dict) -> str:
+    """Plain refusal for a re-queue attempt, naming the existing job's
+    state so the user knows where to find it instead."""
+    title = (job.get("metadata") or {}).get("title") or job.get("folder", "")
+    state = _STATUS_WORDS.get(job.get("status"), job.get("status"))
+    return (f"Already queued: '{title}' is {state} — open it from "
+            f"the Queue tab instead of queueing it again.")
+
+
 def _create_job_record(folder: str) -> tuple[dict, str]:
     """Scan + auto-sort one folder into a job record (status
     'created', not yet queued). Returns (job, route) where route is
@@ -1754,6 +1807,10 @@ def jobs_api():
         path = _resolve_source_path(rel)
         if path is None or not os.path.isfile(path):
             return jsonify({"ok": False, "error": f"File not found: {rel}"}), 404
+        dup = _active_job_for_file(path)
+        if dup is not None:
+            return jsonify({"ok": False, "error": _duplicate_message(dup),
+                            "duplicate_job_id": dup["id"]}), 400
         job = _create_single_file_job(path)
         job = _enqueue_job(job)
         flog.log_info(job["id"], "queue",
@@ -1766,6 +1823,10 @@ def jobs_api():
     folder = _resolve_source_path(rel)
     if folder is None or not os.path.isdir(folder):
         return jsonify({"ok": False, "error": f"Folder not found: {rel}"}), 404
+    dup = _active_job_for_folder(folder)
+    if dup is not None:
+        return jsonify({"ok": False, "error": _duplicate_message(dup),
+                        "duplicate_job_id": dup["id"]}), 400
     try:
         job, route = _create_job_record(folder)
     except ValueError as exc:
@@ -2016,7 +2077,9 @@ def queue_bulk_api():
     """Queue lots of items at once: one queue entry per book/folder.
     Single-file items auto-queue; multi-file items are created in
     review state (they still need their order checked) and join the
-    build queue once confirmed. Empty folders are reported, not queued."""
+    build queue once confirmed. Empty folders are reported, not queued.
+    So are folders already queued, building, or waiting for review —
+    reported as duplicates, never queued twice."""
     if setup_status()["setup_required"]:
         return jsonify({"ok": False, "setup_required": True,
                         "error": "Finish first-run setup first."}), 400
@@ -2042,6 +2105,12 @@ def queue_bulk_api():
                 results.append({"item": rel, "route": "error",
                                 "error": f"File not found: {rel}"})
                 continue
+            dup = _active_job_for_file(path)
+            if dup is not None:
+                results.append({"item": rel, "route": "duplicate",
+                                "error": _duplicate_message(dup),
+                                "job_id": dup["id"]})
+                continue
             job = _create_single_file_job(path)
             job = _enqueue_job(job)
             queued_n += 1
@@ -2053,6 +2122,12 @@ def queue_bulk_api():
         if folder is None or not os.path.isdir(folder):
             results.append({"item": rel, "route": "error",
                             "error": f"Folder not found: {rel}"})
+            continue
+        dup = _active_job_for_folder(folder)
+        if dup is not None:
+            results.append({"item": rel, "route": "duplicate",
+                            "error": _duplicate_message(dup),
+                            "job_id": dup["id"]})
             continue
         try:
             job, route = _create_job_record(folder)
