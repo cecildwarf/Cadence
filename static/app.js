@@ -122,8 +122,8 @@
     if (reviewCount > 0) { rbadge.textContent = String(reviewCount); rbadge.classList.remove("hidden"); }
     else rbadge.classList.add("hidden");
     $("review-banner").innerHTML = reviewCount > 0
-      ? '<div class="banner warn"><strong>🔍 ' + reviewCount + ' book(s) need a health review</strong> — held in the Review folder, not in Plex. '
-        + '<button class="secondary" id="banner-review-btn" type="button">Open Review</button></div>'
+      ? '<div class="banner warn"><strong>🩺 ' + reviewCount + ' book(s) need a health check</strong> — held in the Review folder, not in Plex. '
+        + '<button class="secondary" id="banner-review-btn" type="button">Open Health check</button></div>'
       : "";
     const rbtn = $("banner-review-btn");
     if (rbtn) rbtn.addEventListener("click", () => showTab("review"));
@@ -795,7 +795,7 @@
     }, 2000);
   }
 
-  /* --- Health Review tab --- */
+  /* --- Health check tab --- */
   let reviewData = null;
   let reviewAction = null; // { jobId, action: "approve" | "reject" }
   function healthTable(h) {
@@ -816,7 +816,7 @@
     const { data } = await api("/api/review");
     const list = $("review-list");
     if (!data || !data.ok) {
-      $("review-msg").textContent = "✕ Could not load Review: " + ((data && data.error) || "unknown error");
+      $("review-msg").textContent = "✕ Could not load Health check: " + ((data && data.error) || "unknown error");
       list.innerHTML = "";
       return;
     }
@@ -825,8 +825,7 @@
       ? reviewData.length + " book(s) waiting for a decision · Review folder: " + (data.review_dir || "(not set)")
       : "";
     list.innerHTML = "";
-    if (!reviewData.length) list.innerHTML = "<li class='jobrow'>Nothing waiting for review.</li>";
-    reviewData.forEach((j) => {
+    if (!reviewData.length) list.innerHTML = "<li class='jobrow'>Nothing waiting for a health check.</li>";
       const h = j.health_report || j.health || {};
       const title = (j.metadata && j.metadata.title) || j.folder;
       const verdict = (h.verdict || "unknown").toUpperCase();
@@ -1053,7 +1052,7 @@
         + (j.status === "building"
             ? "<button class='danger' data-cancel='1'>✕ Cancel</button>"
             : j.status === "needs_health_review"
-              ? "<button data-review='1'>🔍 Open in Review</button>"
+              ? "<button data-review='1'>🩺 Open in Health check</button>"
               : "<button class='danger' data-clear='1'>✕ Clear</button>") + "</div>";
       li.querySelector("button.secondary").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); loadJobLog(); });
       const reviewBtn = li.querySelector("[data-review]");

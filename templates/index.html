@@ -14,7 +14,7 @@
 <nav class="tabs" aria-label="Sections">
   <button data-tab="browse" class="secondary">📂 Browse</button>
   <button data-tab="queue" class="secondary">⏳ Queue <span id="queue-count-badge" class="badge queued hidden"></span></button>
-  <button data-tab="review" class="secondary">🔍 Review <span id="review-count-badge" class="badge needs_health_review hidden"></span></button>
+  <button data-tab="review" class="secondary">🩺 Health check <span id="review-count-badge" class="badge needs_health_review hidden"></span></button>
   <button data-tab="cleanup" class="secondary">🧹 Cleanup</button>
   <button data-tab="job" class="secondary">📖 Current book</button>
   <button data-tab="jobs" class="secondary">📋 Jobs</button>
@@ -64,7 +64,7 @@
 
   <!-- HEALTH REVIEW -->
   <section class="card hidden" id="tab-review">
-    <h2>🔍 Review</h2>
+    <h2>🩺 Health check</h2>
     <div class="row">
       <button id="review-refresh" class="secondary">↻ Refresh</button>
     </div>
@@ -303,7 +303,7 @@
 <!-- REVIEW CONFIRM MODAL (Approve / Reject a held file) -->
 <div id="review-modal" class="wizard hidden" role="dialog" aria-modal="true" aria-labelledby="review-modal-title">
   <div class="wizard-card">
-    <h2 id="review-modal-title">🔍 Review decision</h2>
+    <h2 id="review-modal-title">🩺 Health check decision</h2>
     <p id="review-modal-summary" class="hint"></p>
     <div id="review-modal-diagnoses"></div>
     <label for="review-modal-note">Note (optional)</label>

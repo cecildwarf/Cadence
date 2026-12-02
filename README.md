@@ -39,7 +39,7 @@ This pulls the latest code from GitHub and rebuilds the container. Your settings
 
 Nothing moves until the book is successfully in Plex — only then are the originals moved to `Processed/<Author>/<Book>/`, so you can re-process later. A failed, cancelled, held, or rejected book leaves its originals in the source folder.
 
-**Health check:** after every build, the finished file is checked against the book's published length and chapter list. A file that looks wrong never reaches Plex — it waits in the Review folder until you approve it or reject it.
+**Health check:** after every build, the finished file is checked against the book's published length and chapter list. A file that looks wrong never reaches Plex — it waits in the Review folder until you approve it or reject it, from the 🩺 Health check tab.
 
 **Cleanup:** the Cleanup tab lists processed originals whose finished `.m4b` is verified safe to delete, biggest first. Keep any you want, confirm, and it deletes the rest — only ever inside Processed.
 
