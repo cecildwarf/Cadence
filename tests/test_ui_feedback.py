@@ -3,11 +3,12 @@
 * A blank metadata field is highlighted amber (``field-missing``),
   so missing info is spotted at a glance instead of found by
   scrolling. Chapter-title inputs get the same treatment.
-* Errors on the main page are a ≤5-word summary ("Metadata
-  lookup failed") — tap the banner to open the Logs tab, where
-  "Recent errors" lists the full message and everything needed
-  to fix it. The summary is computed server-side by
-  ``cadence_logging.short_error``.
+* No history errors on the main pages at all — a past error used
+  to sit at the top of every screen as a short banner ("Metadata
+  lookup failed"), long after the failure, including on Browse.
+  Errors live only in the Logs tab, where "Recent errors" lists
+  the full message and everything needed to fix it, with a ≤5-word
+  summary computed server-side by ``cadence_logging.short_error``.
 """
 import os
 import sys
@@ -45,18 +46,22 @@ def test_chapter_title_inputs_highlight_when_cleared():
     assert 'classList.toggle("field-missing"' in js
 
 
-def test_main_page_error_is_a_short_summary_only():
-    # The main page shows a ≤5-word summary, never the full error.
+def test_no_history_errors_on_main_pages():
+    # No error banner of any kind on the main pages: a past error
+    # used to sit at the top of every screen (the stale "Metadata
+    # lookup failed" on Browse, long after the lookup). History
+    # errors live only in the Logs tab's Recent errors.
     html = _read("templates/index.html")
-    assert 'id="last-error-banner"' in html
+    assert 'id="last-error-banner"' not in html
     js = _read("static/app.js")
-    assert "errors[0].short" in js
-    assert "tap for details in Logs" in js
-    # Tapping the banner opens the Logs tab for the full error.
-    assert 'showTab("logs")' in js
-    # The banner must not render the full message.
-    banner = js.split("last-error-short")[1].split("loadRecentErrors")[0]
-    assert "errors[0].message" not in banner
+    assert "last-error-banner" not in js
+    assert "last-error-short" not in js
+    assert "tap for details in Logs" not in js
+    # loadHealth (the status refresh behind every main page) must
+    # not fetch the error history at all.
+    health = js.split("async function loadHealth()")[1].split("async function loadRecentErrors()")[0]
+    assert "/api/logs/last-errors" not in health
+    assert "errors[0]" not in health
 
 
 def test_short_error_summaries():

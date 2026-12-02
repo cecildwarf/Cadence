@@ -127,25 +127,11 @@
       : "";
     const rbtn = $("banner-review-btn");
     if (rbtn) rbtn.addEventListener("click", () => showTab("review"));
-    // Main-page errors stay short: a ≤5-word summary (the server
-    // computes it) that says what's wrong at a glance. The full
-    // error and everything needed to fix it live in the Logs tab —
-    // tap the banner to open it.
-    const { data: le } = await api("/api/logs/last-errors");
-    const errors = (le && le.errors) || [];
-    const leb = $("last-error-banner");
-    if (errors.length) {
-      leb.innerHTML = '<div class="banner error" role="button" tabindex="0" id="last-error-short">'
-        + "<strong>⛔ " + esc(errors[0].short || "Something failed") + "</strong>"
-        + " — tap for details in Logs.</div>";
-      const openLogs = () => showTab("logs");
-      $("last-error-short").addEventListener("click", openLogs);
-      $("last-error-short").addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLogs(); }
-      });
-    } else {
-      leb.innerHTML = "";
-    }
+    // No history errors on the main pages, ever. A past error used
+    // to sit here as a banner on every screen until something else
+    // failed — the stale "Metadata lookup failed" on Browse was the
+    // proof. Errors live only in the Logs tab (Recent errors, via
+    // loadRecentErrors below); the main pages stay clean.
   }
 
   // Recent errors live in the Logs tab, not as a banner on the
