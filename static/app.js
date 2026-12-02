@@ -9,6 +9,7 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   let browsePath = "";
+  let browseParent = "";
   let browseEntries = [];
   let currentJob = null;
   let pollTimer = null;
@@ -229,6 +230,14 @@
     });
   }
   function pickFolder(path) {
+    // "browse" is not an input field: picking a folder here moves
+    // Browse itself to that folder (any folder under the media root).
+    if (pickerTarget === "browse") {
+      browsePath = path;
+      closePicker();
+      loadBrowse();
+      return;
+    }
     if (pickerTarget) $(pickerTarget).value = path;
     closePicker();
   }
@@ -240,49 +249,67 @@
   $("picker-use").addEventListener("click", () => pickFolder(pickerPath));
   $("picker-cancel").addEventListener("click", closePicker);
 
-  /* --- Browse + bulk queueing --- */
+  /* --- Browse + bulk queueing ---
+     Browse starts in the inbox, but it is not locked to it: Up
+     walks to the media root, Change folder jumps anywhere under
+     it, and Process this folder turns the folder you are IN —
+     loose audio files, no subfolder needed — into one book. */
   async function loadBrowse() {
     const { data } = await api("/api/browse?path=" + encodeURIComponent(browsePath));
     const list = $("browse-list");
     $("select-all").checked = false;
     if (!data || !data.ok) {
-      list.innerHTML = "<li class='entry'>Could not list inbox: " + esc((data && data.error) || "unknown error")
+      list.innerHTML = "<li class='entry'>Could not list folder: " + esc((data && data.error) || "unknown error")
         + ((data && data.setup_required) ? " <button class='secondary' id='browse-setup-btn' type='button'>Open setup</button>" : "") + "</li>";
       const b = $("browse-setup-btn");
       if (b) b.addEventListener("click", () => { setupDismissed = false; showSetup([]); });
       return;
     }
-    $("browse-crumb").textContent = "Inbox: " + data.inbox + " — " + (data.path || "/");
+    browsePath = data.path || "/";
+    browseParent = data.parent || browsePath;
+    $("browse-crumb").textContent = browsePath;
+    const procBtn = $("browse-process");
+    const direct = data.audio_files || 0;
+    procBtn.classList.toggle("hidden", direct === 0);
+    procBtn.textContent = direct === 1 ? "▶ Process this folder (1 file)" : "▶ Process this folder (" + direct + " files)";
     browseEntries = data.entries || [];
     list.innerHTML = "";
     if (!browseEntries.length) list.innerHTML = "<li class='entry'>Empty folder — nothing here yet.</li>";
     browseEntries.forEach((e) => {
       const li = document.createElement("li");
       li.className = "entry";
+      const entryPath = e.path || e.rel;
       if (e.type === "folder") {
         const routing = e.audio_files === 1 ? "1 file → will auto-queue"
           : e.audio_files === 0 ? "No audio files here"
           : e.audio_files + " files → review order first";
-        li.innerHTML = "<label class='checkrow'><input type='checkbox' class='pick' data-rel='" + esc(e.rel) + "' data-kind='folder'> "
+        li.innerHTML = "<label class='checkrow'><input type='checkbox' class='pick' data-rel='" + esc(entryPath) + "' data-kind='folder'> "
           + "<span class='filename'>📁 " + esc(e.name) + "</span></label>"
           + "<div class='meta-line'>" + e.audio_files + " audio file(s) · " + esc(routing) + "</div>"
           + "<div class='row'><button class='secondary'>Open</button>"
           + "<button data-start='1'>▶ Start book from this folder</button></div>";
-        li.querySelector("button.secondary").addEventListener("click", () => { browsePath = e.rel; loadBrowse(); });
-        li.querySelector("[data-start]").addEventListener("click", () => startJob(e.rel));
+        li.querySelector("button.secondary").addEventListener("click", () => { browsePath = entryPath; loadBrowse(); });
+        li.querySelector("[data-start]").addEventListener("click", () => startJob(entryPath));
       } else {
-        li.innerHTML = "<label class='checkrow'><input type='checkbox' class='pick' data-rel='" + esc(e.rel) + "' data-kind='file'> "
+        li.innerHTML = "<label class='checkrow'><input type='checkbox' class='pick' data-rel='" + esc(entryPath) + "' data-kind='file'> "
           + "<span class='filename'>🎵 " + esc(e.name) + "</span></label>"
           + "<div class='meta-line'>" + (e.size / 1e6).toFixed(1) + " MB · 1 file → will auto-queue</div>"
           + "<div class='row'><button data-queue-file='1'>▶ Queue this file</button></div>";
-        li.querySelector("[data-queue-file]").addEventListener("click", () => queueItems([{ file: e.rel }]));
+        li.querySelector("[data-queue-file]").addEventListener("click", () => queueItems([{ file: entryPath }]));
       }
       list.appendChild(li);
     });
   }
   $("browse-up").addEventListener("click", () => {
-    browsePath = browsePath.split("/").slice(0, -1).join("/");
+    browsePath = browseParent || browsePath;
     loadBrowse();
+  });
+  $("browse-change").addEventListener("click", () => {
+    pickerTarget = "browse";
+    openPicker(browsePath || mountedRoot || "/");
+  });
+  $("browse-process").addEventListener("click", () => {
+    if (browsePath) startJob(browsePath);
   });
   $("browse-refresh").addEventListener("click", loadBrowse);
   $("select-all").addEventListener("change", (e) => {
@@ -301,7 +328,7 @@
     queueItems(items);
   });
   $("queue-all").addEventListener("click", () => {
-    const items = browseEntries.map((e) => (e.type === "file" ? { file: e.rel } : { folder: e.rel }));
+    const items = browseEntries.map((e) => (e.type === "file" ? { file: e.path || e.rel } : { folder: e.path || e.rel }));
     if (!items.length) { $("bulk-msg").textContent = "Nothing in this folder to queue."; return; }
     queueItems(items);
   });

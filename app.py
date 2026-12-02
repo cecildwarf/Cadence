@@ -2,12 +2,13 @@
 Cadence — self-hosted audiobook tool (Bragi Books replacement).
 
 Mobile-first, LAN-only web UI. The phone is a remote control, NOT a
-file source: the app browses server-side folders under INBOX_DIR,
-so there is no file upload from the phone in the main flow.
+file source: the app browses server-side folders anywhere under the
+mounted media root (the inbox is just where Browse starts), so
+there is no file upload from the phone in the main flow.
 
 Workflows (all work end-to-end on phone AND desktop — no step is
 desktop-only):
-  Browse inbox folder -> auto-sort review/reorder -> metadata
+  Browse any folder -> auto-sort review/reorder -> metadata
   (ASIN / audnexus, editable) -> queue -> Build single .m4b ->
   HEALTH CHECK (against the metadata runtime/chapters) -> Plex tree,
   or the Review folder when the check holds the file for a human.
@@ -1165,6 +1166,31 @@ def _safe_join(base: str, rel: str) -> str | None:
     return target
 
 
+def _resolve_source_path(value: str) -> str | None:
+    """Resolve a Browse / job / queue path to an absolute folder or file.
+
+    Browse is no longer locked to the inbox: a book can live in any
+    folder the container can see (a Completed folder, the Plex
+    library tree, Processed, anywhere under the mounted media root).
+    * An absolute path must live under the mounted media root when
+      one is configured (Docker); without a root (dev / tests) any
+      absolute path is allowed.
+    * A relative path is the old inbox-relative form, kept so saved
+      flows and tests keep working.
+    Returns the real path, or None when the value escapes its base
+    (traversal / outside the media root)."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    if os.path.isabs(value):
+        target = os.path.realpath(value)
+        root = mounted_root()
+        if root and not _is_inside(root, target):
+            return None
+        return target
+    return _safe_join(SETTINGS.get("inbox_dir", ""), value)
+
+
 def _create_job_record(folder: str) -> tuple[dict, str]:
     """Scan + auto-sort one folder into a job record (status
     'created', not yet queued). Returns (job, route) where route is
@@ -1651,23 +1677,35 @@ def browse():
                         "error": "Finish first-run setup first — pick an "
                                  "inbox and an output folder in the setup wizard."}), 400
     rel = request.args.get("path", "")
-    target = _safe_join(SETTINGS["inbox_dir"], rel)
+    if not rel.strip():
+        target = os.path.realpath(SETTINGS["inbox_dir"])
+    else:
+        target = _resolve_source_path(rel)
     if target is None or not os.path.isdir(target):
         flog.log_warn(None, "browse", f"Browse rejected/invalid path: rel={rel!r}")
-        return jsonify({"ok": False, "error": f"Folder not found under inbox: {rel}"}), 404
+        return jsonify({"ok": False,
+                        "error": f"Folder not found: {rel} — pick a folder "
+                                 f"under the media root."}), 404
+    root = mounted_root()
+    parent = os.path.dirname(target.rstrip("/")) or "/"
+    if root and not _is_inside(root, parent):
+        parent = root
     entries = []
+    direct_audio = 0
     for name in sorted(os.listdir(target)):
         full = os.path.join(target, name)
         if os.path.isdir(full):
             count = sum(1 for _r, _d, fs in os.walk(full)
                         for f in fs if os.path.splitext(f)[1].lower() in AUDIO_EXTS)
-            entries.append({"name": name, "type": "folder", "rel": os.path.join(rel, name),
-                            "audio_files": count})
+            entries.append({"name": name, "type": "folder", "path": full,
+                            "rel": full, "audio_files": count})
         elif os.path.splitext(name)[1].lower() in AUDIO_EXTS:
-            entries.append({"name": name, "type": "file", "rel": os.path.join(rel, name),
-                            "size": os.path.getsize(full)})
-    return jsonify({"ok": True, "path": rel or "/", "inbox": SETTINGS["inbox_dir"],
-                    "entries": entries})
+            direct_audio += 1
+            entries.append({"name": name, "type": "file", "path": full,
+                            "rel": full, "size": os.path.getsize(full)})
+    return jsonify({"ok": True, "path": target, "inbox": SETTINGS["inbox_dir"],
+                    "root": root or "/", "parent": parent,
+                    "audio_files": direct_audio, "entries": entries})
 
 
 # ---------------------------------------------------------------------------
@@ -1688,9 +1726,9 @@ def jobs_api():
     # A lone file picked on its own: straight to the queue.
     if data.get("file"):
         rel = (data.get("file") or "").strip()
-        path = _safe_join(SETTINGS["inbox_dir"], rel)
+        path = _resolve_source_path(rel)
         if path is None or not os.path.isfile(path):
-            return jsonify({"ok": False, "error": f"File not found under inbox: {rel}"}), 404
+            return jsonify({"ok": False, "error": f"File not found: {rel}"}), 404
         job = _create_single_file_job(path)
         job = _enqueue_job(job)
         flog.log_info(job["id"], "queue",
@@ -1700,9 +1738,9 @@ def jobs_api():
         return jsonify({"ok": True, "job": _with_live_position(job),
                         "route": "auto_queue"})
     rel = (data.get("folder") or "").strip()
-    folder = _safe_join(SETTINGS["inbox_dir"], rel)
+    folder = _resolve_source_path(rel)
     if folder is None or not os.path.isdir(folder):
-        return jsonify({"ok": False, "error": f"Folder not found under inbox: {rel}"}), 404
+        return jsonify({"ok": False, "error": f"Folder not found: {rel}"}), 404
     try:
         job, route = _create_job_record(folder)
     except ValueError as exc:
@@ -1888,10 +1926,10 @@ def queue_bulk_api():
             continue
         if item.get("file"):
             rel = str(item["file"]).strip()
-            path = _safe_join(SETTINGS["inbox_dir"], rel)
+            path = _resolve_source_path(rel)
             if path is None or not os.path.isfile(path):
                 results.append({"item": rel, "route": "error",
-                                "error": f"File not found under inbox: {rel}"})
+                                "error": f"File not found: {rel}"})
                 continue
             job = _create_single_file_job(path)
             job = _enqueue_job(job)
@@ -1900,10 +1938,10 @@ def queue_bulk_api():
                             "title": (job.get("metadata") or {}).get("title")})
             continue
         rel = str(item.get("folder") or "").strip()
-        folder = _safe_join(SETTINGS["inbox_dir"], rel)
+        folder = _resolve_source_path(rel)
         if folder is None or not os.path.isdir(folder):
             results.append({"item": rel, "route": "error",
-                            "error": f"Folder not found under inbox: {rel}"})
+                            "error": f"Folder not found: {rel}"})
             continue
         try:
             job, route = _create_job_record(folder)
