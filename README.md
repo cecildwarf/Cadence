@@ -33,7 +33,7 @@ This pulls the latest code from GitHub and rebuilds the container. Your settings
 ## How to use
 
 1. **Browse** — pick book folders anywhere under the media root, not just the inbox. Browse starts in the inbox; ⬆ Up walks up to the media root, 📂 Change folder jumps to any folder (a Completed folder, the Plex library tree, Processed), and ▶ Process this folder turns the folder you are in — loose audio files, no subfolder needed — into one book. "Queue all in this folder" queues each subfolder as its own book. Your phone is a remote control; no file upload from it is needed.
-2. **Review the order** (multi-file books) — auto-sort guesses the order and shows its confidence per file. Fix it with ↑ ↓ buttons or drag, then confirm. Single-file books skip this and queue straight away.
+2. **Review the order** (multi-file books) — auto-sort guesses the order and shows its confidence per file. Fix it with ↑ ↓ buttons or drag, then confirm. Single-file books skip this and queue straight away. The chapter title on each file is what Plex shows as that chapter in the finished `.m4b` (it is not used for sorting); rename them all at once with 📖 Rename from book (real chapter titles from the metadata, when the book has a chapter list) or 🔢 Rename Chapter 01… (numbered fallback) — both show the full planned list to verify the order before you apply.
 3. **Build** — one `.m4b` with a chapter per file, tags and cover art. Watch the live progress bar in the Queue tab.
 4. **Rescan Plex** — point Plex at the output folder as a **Music** library ("Prefer local metadata" on).
 

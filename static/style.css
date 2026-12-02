@@ -133,6 +133,10 @@ pre.log {
 }
 pre.log .err-line { color: #ff9d97; }
 .cover { max-width: 180px; border-radius: 8px; display: block; margin: 8px 0; }
+/* Rename preview: the full planned title list, scrollable so all
+   200-odd rows can be checked before anything is applied. */
+.scroll-list { max-height: 40vh; overflow-y: auto; margin: 8px 0; }
+.scroll-list .preview-row { padding: 4px 0; border-bottom: 1px solid var(--border); font-size: 15px; word-break: break-word; }
 .grid2 { display: grid; grid-template-columns: 1fr; gap: 12px; }
 footer { color: var(--muted); font-size: 14px; padding: 16px; text-align: center; }
 /* Desktop: wider table-like layout, same pages, same controls. */

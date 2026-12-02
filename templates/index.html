@@ -133,6 +133,17 @@
       <h3>Files — confirmed order (<span id="file-count">0</span>)</h3>
       <div class="row">
         <button id="resort-btn" class="secondary">↻ Re-sort</button>
+        <button id="rename-book-btn" class="secondary">📖 Rename from book</button>
+        <button id="rename-numbered-btn" class="secondary">🔢 Rename Chapter 01…</button>
+      </div>
+      <div id="rename-preview" class="hidden">
+        <h4 id="rename-preview-title"></h4>
+        <p id="rename-preview-note" class="meta-line"></p>
+        <div id="rename-preview-list" class="scroll-list"></div>
+        <div class="row">
+          <button id="rename-confirm-btn">✓ Apply these titles</button>
+          <button id="rename-cancel-btn" class="secondary">Cancel</button>
+        </div>
       </div>
       <ul class="clean" id="file-list"></ul>
       <div class="row">

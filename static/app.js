@@ -405,6 +405,11 @@
     if (m.cover_url) { cover.src = m.cover_url; cover.classList.remove("hidden"); $("cover-msg").textContent = "Cover will be embedded in the .m4b."; }
     else { cover.classList.add("hidden"); $("cover-msg").textContent = ""; }
     $("file-count").textContent = String((j.files || []).length);
+    // "Rename from book" needs a chapter list in the metadata;
+    // without one only the numbered rename is offered.
+    const hasChapters = ((j.metadata || {}).chapters || []).length > 0;
+    $("rename-book-btn").disabled = !hasChapters;
+    $("rename-book-btn").title = hasChapters ? "" : "No chapter list in the metadata for this book — use the numbered rename.";
     $("text-job-log").href = "/logs/" + j.id + "/text";
     renderFileList();
     if (j.status === "building" || j.status === "queued") startPolling(); else stopPolling();
@@ -510,11 +515,67 @@
       alert("Could not re-sort: " + ((data && data.error) || "unknown error"));
     }
   });
-  $("build-btn").addEventListener("click", async () => {
+  // Chapter titles are what Plex shows for each file's chapter
+  // in the finished .m4b — they are not used for sorting. The
+  // rename buttons plan new titles for every file, show the full
+  // list to verify the order first, and only apply on Confirm.
+  function collectFileTitles() {
     document.querySelectorAll("#file-list .filerow").forEach((li, i) => {
       const input = li.querySelector(".chapter-title");
       if (input && currentJob.files[i]) currentJob.files[i].chapter_title = input.value;
     });
+  }
+  let pendingRenameMode = null;
+  async function requestRename(mode) {
+    if (!currentJob) return;
+    collectFileTitles();
+    const { data } = await api("/api/jobs/" + currentJob.id + "/rename-chapters", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ mode, files: currentJob.files }),
+    });
+    if (!data || !data.ok) {
+      alert("Could not plan rename: " + ((data && data.error) || "unknown error"));
+      return;
+    }
+    pendingRenameMode = mode;
+    $("rename-preview-title").textContent = mode === "metadata"
+      ? "New titles from the book's chapters — check the order, then apply"
+      : "New titles Chapter 01, 02, … — check the order, then apply";
+    $("rename-preview-note").textContent = data.warnings && data.warnings.length
+      ? data.warnings.join(" ") : "";
+    $("rename-preview-list").innerHTML = data.preview.map((p) =>
+      "<div class='preview-row'>#" + p.index + " — " + esc(p.file) + " → <strong>" + esc(p.new) + "</strong></div>"
+    ).join("");
+    $("rename-preview").classList.remove("hidden");
+    $("rename-preview").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  $("rename-book-btn").addEventListener("click", () => requestRename("metadata"));
+  $("rename-numbered-btn").addEventListener("click", () => requestRename("numbered"));
+  $("rename-cancel-btn").addEventListener("click", () => {
+    pendingRenameMode = null;
+    $("rename-preview").classList.add("hidden");
+  });
+  $("rename-confirm-btn").addEventListener("click", async () => {
+    if (!currentJob || !pendingRenameMode) return;
+    const btn = $("rename-confirm-btn");
+    btn.disabled = true;
+    const { data } = await api("/api/jobs/" + currentJob.id + "/rename-chapters", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ mode: pendingRenameMode, apply: true, files: currentJob.files }),
+    });
+    btn.disabled = false;
+    if (data && data.ok) {
+      currentJob = data.job;
+      pendingRenameMode = null;
+      $("rename-preview").classList.add("hidden");
+      renderJob();
+      alert("✓ Renamed " + data.applied + " chapter titles.");
+    } else {
+      alert("Could not rename: " + ((data && data.error) || "unknown error"));
+    }
+  });
+  $("build-btn").addEventListener("click", async () => {
+    collectFileTitles();
     // A queued job's fields can be saved from the queue row's Edit
     // first; here the Build button confirms a reviewed book.
     const { data } = await api("/api/jobs/" + currentJob.id + "/confirm", {

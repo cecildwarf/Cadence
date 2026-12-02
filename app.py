@@ -62,6 +62,7 @@ from flask import Flask, jsonify, render_template, request, Response, send_file
 
 import backoff as backoff_mod
 import build as build_mod
+import chapters as chapters_mod
 import cleanup as cleanup_mod
 import cadence_logging as flog
 import cadence_queue as queue_mod
@@ -1886,6 +1887,61 @@ def job_resort(job_id):
                   f"manual reordering discarded.",
                   outcome="success")
     return jsonify({"ok": True, "job": _with_live_position(job)})
+
+
+@app.route("/api/jobs/<job_id>/rename-chapters", methods=["POST"])
+def job_rename_chapters(job_id):
+    """Bulk-rename every file's chapter title — the title Plex
+    shows for that file's chapter in the finished .m4b.
+
+    Two-step, by design: with ``apply`` false (or absent) it only
+    returns the planned titles so the UI can show the full list
+    for the user to verify the files are in the right order first.
+    With ``apply`` true it writes the titles and saves the job.
+    ``mode`` is "numbered" (Chapter 01, Chapter 02, ...) or
+    "metadata" (real book-chapter titles from the audnexus chapter
+    list, mapped by time — see chapters.py). An optional ``files``
+    list in the body is the base order, so the preview matches
+    what is on screen even if the order was changed there and not
+    yet saved; otherwise the job's saved files are used. Only
+    before the build starts."""
+    job = load_job(job_id)
+    if job is None:
+        return jsonify({"ok": False, "error": f"Job {job_id} not found"}), 404
+    if job.get("status") not in ("created", "queued"):
+        return jsonify({"ok": False,
+                        "error": f"Job is {job.get('status')} — its chapter "
+                                 f"titles can no longer be renamed."}), 409
+    data = request.get_json(force=True) or {}
+    mode = (data.get("mode") or "numbered").strip()
+    if mode not in ("numbered", "metadata"):
+        return jsonify({"ok": False,
+                        "error": f"Unknown rename mode '{mode}'."}), 400
+    files = data.get("files")
+    if not (isinstance(files, list) and files):
+        files = job.get("files") or []
+    if not files:
+        return jsonify({"ok": False, "error": "Job has no files to rename."}), 400
+    chapters = (job.get("metadata") or {}).get("chapters") or []
+    try:
+        planned, warnings = chapters_mod.plan_rename(files, chapters, mode)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    if not data.get("apply"):
+        return jsonify({"ok": True, "mode": mode, "preview": planned,
+                        "warnings": warnings})
+    for f, p in zip(files, planned):
+        f["chapter_title"] = p["new"]
+    job["files"] = files
+    save_job(job)
+    flog.log_info(job_id, "rename",
+                  f"Chapter titles renamed ({mode}): {len(planned)} file(s) — "
+                  f"first '{planned[0]['new']}', last "
+                  f"'{planned[-1]['new']}'.",
+                  outcome="success")
+    return jsonify({"ok": True, "mode": mode, "applied": len(planned),
+                    "warnings": warnings,
+                    "job": _with_live_position(job)})
 
 
 @app.route("/api/jobs/<job_id>/confirm", methods=["POST"])
