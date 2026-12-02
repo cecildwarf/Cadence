@@ -405,14 +405,46 @@
     if (m.cover_url) { cover.src = m.cover_url; cover.classList.remove("hidden"); $("cover-msg").textContent = "Cover will be embedded in the .m4b."; }
     else { cover.classList.add("hidden"); $("cover-msg").textContent = ""; }
     $("file-count").textContent = String((j.files || []).length);
+    renderConfidenceSummary();
+    renderFileList();
     // "Rename from book" needs a chapter list in the metadata;
     // without one only the numbered rename is offered.
     const hasChapters = ((j.metadata || {}).chapters || []).length > 0;
     $("rename-book-btn").disabled = !hasChapters;
     $("rename-book-btn").title = hasChapters ? "" : "No chapter list in the metadata for this book — use the numbered rename.";
     $("text-job-log").href = "/logs/" + j.id + "/text";
-    renderFileList();
     if (j.status === "building" || j.status === "queued") startPolling(); else stopPolling();
+  }
+
+  // Confidence summary, above the file list: the green HIGH badge
+  // on each file is auto-sort's confidence that the file sits in
+  // the right position. This banner totals it, so a long list can
+  // be trusted after a spot-check of the first few — and when
+  // anything is unsure, it names exactly those files to check.
+  function renderConfidenceSummary() {
+    const files = currentJob.files || [];
+    const box = $("confidence-summary");
+    if (!files.length) { box.innerHTML = ""; return; }
+    let high = 0, medium = 0, low = 0;
+    const unsure = [];
+    files.forEach((f, i) => {
+      const c = f.confidence || "low";
+      if (c === "high") high++;
+      else if (c === "medium") medium++;
+      else low++;
+      if (c !== "high") unsure.push({ idx: i + 1, file: f, conf: c });
+    });
+    const total = files.length;
+    if (!unsure.length) {
+      box.innerHTML = "<div class='banner ok'><strong>✓ Order confidence: "
+        + total + "/" + total + " high.</strong> Spot-check the first few, then Build — no need to read the whole list.</div>";
+      return;
+    }
+    box.innerHTML = "<div class='banner warn'><strong>⚠ Order confidence: "
+      + high + " high, " + medium + " medium, " + low + " low.</strong> "
+      + "Check these " + unsure.length + " file(s) — the rest are high-confidence:"
+      + "<ul>" + unsure.map((u) => "<li>#" + u.idx + " — " + esc(u.file.name)
+        + " (" + esc(u.conf.toUpperCase()) + ": " + esc(u.file.reason || "") + ")</li>").join("") + "</ul></div>";
   }
 
   function renderFileList() {
