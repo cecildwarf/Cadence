@@ -12,11 +12,15 @@
 </header>
 
 <nav class="tabs" aria-label="Sections">
+  <!-- Tab order follows the book's journey: pick it (Browse) →
+       check/fix it (Current book) → build it (Queue) → approve it
+       if held (Health check) → delete the originals (Cleanup) →
+       history (Jobs) → diagnostics (Logs) → setup (Settings). -->
   <button data-tab="browse" class="secondary">📂 Browse</button>
+  <button data-tab="job" class="secondary">📖 Current book</button>
   <button data-tab="queue" class="secondary">⏳ Queue <span id="queue-count-badge" class="badge queued hidden"></span></button>
   <button data-tab="review" class="secondary">🩺 Health check <span id="review-count-badge" class="badge needs_health_review hidden"></span></button>
   <button data-tab="cleanup" class="secondary">🧹 Cleanup</button>
-  <button data-tab="job" class="secondary">📖 Current book</button>
   <button data-tab="jobs" class="secondary">📋 Jobs</button>
   <button data-tab="logs" class="secondary">📜 Logs</button>
   <button data-tab="settings" class="secondary">⚙️ Settings</button>
