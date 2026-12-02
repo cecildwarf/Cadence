@@ -452,18 +452,11 @@
         const from = parseInt(e.dataTransfer.getData("text/plain"), 10);
         if (!isNaN(from)) moveFile(from, idx);
       });
-      let touchY = null, touchFrom = null;
-      li.addEventListener("touchstart", (e) => { touchY = e.touches[0].clientY; touchFrom = idx; }, { passive: true });
-      li.addEventListener("touchmove", (e) => {
-        if (touchY === null) return;
-        const dy = e.touches[0].clientY - touchY;
-        if (Math.abs(dy) > 64) {
-          const to = touchFrom + (dy > 0 ? 1 : -1);
-          touchY = e.touches[0].clientY; touchFrom = to;
-          moveFile(idx, to);
-        }
-      }, { passive: true });
-      li.addEventListener("touchend", () => { touchY = null; touchFrom = null; });
+      // No touch-drag reordering: on a phone, a finger moving down
+      // the list is scrolling, and the old handler moved a file one
+      // slot for every 64px of scroll — scrolling through a long
+      // book scrambled it. Touch reordering is the ↑ ↓ and Move to #
+      // buttons; mouse drag still works on desktop.
       list.appendChild(li);
     });
   }
@@ -502,6 +495,21 @@
     }
   });
 
+  $("resort-btn").addEventListener("click", async () => {
+    if (!currentJob) return;
+    if (!confirm("Re-sort the files by auto-sort? Any manual reordering is discarded.")) return;
+    const btn = $("resort-btn");
+    btn.disabled = true;
+    const { data } = await api("/api/jobs/" + currentJob.id + "/resort", { method: "POST" });
+    btn.disabled = false;
+    if (data && data.ok) {
+      currentJob = data.job;
+      renderJob();
+      alert("✓ Re-sorted — check the order, then Build.");
+    } else {
+      alert("Could not re-sort: " + ((data && data.error) || "unknown error"));
+    }
+  });
   $("build-btn").addEventListener("click", async () => {
     document.querySelectorAll("#file-list .filerow").forEach((li, i) => {
       const input = li.querySelector(".chapter-title");

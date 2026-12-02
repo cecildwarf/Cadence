@@ -99,7 +99,7 @@ DEFAULTS = {
     "review_dir": os.environ.get("REVIEW_DIR", ""),
     "temp_dir": os.environ.get("TEMP_DIR", os.path.join(DATA_DIR, "temp")),
     "bitrate": os.environ.get("AAC_BITRATE", "96k"),
-    "audnexus_url": os.environ.get("AUDNEXUS_URL", "https://api.audnexus.com"),
+    "audnexus_url": os.environ.get("AUDNEXUS_URL", "https://api.audnex.us"),
     # processed (default: move originals to Processed/<Author>/<Book>/)
     # or keep (leave originals in place). Originals are NEVER
     # deleted automatically at build time.
@@ -149,6 +149,21 @@ def load_settings() -> dict:
         flog.log_error(None, "startup",
                        f"Settings file {SETTINGS_PATH} unreadable — using defaults. "
                        f"Exact error: {exc!r}")
+    # Migrate the dead audnexus host: api.audnexus.com stopped
+    # answering (empty replies; the container could not even resolve
+    # it), and its /books?title= search route 404s on the current
+    # API. The live host is api.audnex.us. A saved old URL in
+    # settings.json would otherwise keep overriding the new default
+    # forever, so it is rewritten here and logged.
+    old_api = (settings.get("audnexus_url") or "").strip().rstrip("/")
+    if old_api in ("https://api.audnexus.com", "http://api.audnexus.com",
+                   "api.audnexus.com"):
+        settings["audnexus_url"] = "https://api.audnex.us"
+        flog.log_warn(None, "startup",
+                      "audnexus_url pointed at the dead host "
+                      "api.audnexus.com — moved to the live host "
+                      "https://api.audnex.us (no API key needed).",
+                      outcome="warning")
     # Migrate the old originals behaviour: 'move_done' is the old
     # name for 'processed'; 'delete' is no longer offered — originals
     # are never deleted automatically at build time, so an old
@@ -1838,6 +1853,37 @@ def job_fields(job_id):
                   "Job details edited before building "
                   f"(title='{job.get('metadata', {}).get('title')}', "
                   f"{len(job.get('files') or [])} file(s)).",
+                  outcome="success")
+    return jsonify({"ok": True, "job": _with_live_position(job)})
+
+
+@app.route("/api/jobs/<job_id>/resort", methods=["POST"])
+def job_resort(job_id):
+    """Re-run auto-sort on a job's files, discarding any manual
+    reordering done since the job was created — the fix for an
+    order scrambled by scrolling (or by hand). Only before the
+    build starts; a building / finished job's order is final.
+    Chapter titles edited so far survive: auto_sort keeps every
+    field it does not set itself."""
+    job = load_job(job_id)
+    if job is None:
+        return jsonify({"ok": False, "error": f"Job {job_id} not found"}), 404
+    if job.get("status") not in ("created", "queued"):
+        return jsonify({"ok": False,
+                        "error": f"Job is {job.get('status')} — its order "
+                                 f"can no longer be re-sorted."}), 409
+    files = job.get("files") or []
+    if not files:
+        return jsonify({"ok": False, "error": "Job has no files to sort."}), 400
+    result = auto_sort(files)
+    job["files"] = result["ordered"]
+    job["warnings"] = result["warnings"]
+    job["sort_summary"] = result["summary"]
+    save_job(job)
+    flog.log_info(job_id, "sort",
+                  f"Order re-sorted by auto-sort: {len(result['ordered'])} "
+                  f"file(s), {result['summary']['high']} high confidence — "
+                  f"manual reordering discarded.",
                   outcome="success")
     return jsonify({"ok": True, "job": _with_live_position(job)})
 

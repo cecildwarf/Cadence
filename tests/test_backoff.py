@@ -168,7 +168,7 @@ def client(tmp_path, monkeypatch):
         "inbox_dir": str(tmp_path / "inbox"), "output_dir": str(tmp_path / "out"),
         "processed_dir": "", "review_dir": "",
         "temp_dir": str(data_dir / "temp"), "bitrate": "96k",
-        "audnexus_url": "https://api.audnexus.com",
+        "audnexus_url": "https://api.audnex.us",
         "keep_originals": "processed", "timezone": "UTC",
         "backoff_enabled": False, "load_threshold_pct": 70,
         "quiet_grace_seconds": 120, "backoff_check_seconds": 30,

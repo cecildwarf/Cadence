@@ -65,6 +65,9 @@ li.entry, li.filerow, li.jobrow {
   border-radius: var(--radius); padding: 12px; margin: 8px 0;
 }
 li.filerow.dragging { opacity: .5; border-color: var(--accent2); }
+/* A finger on a file row is scrolling, never dragging: let the
+   browser own vertical touch scrolling on file rows. */
+li.filerow { touch-action: pan-y; }
 .filename { font-weight: 600; word-break: break-word; }
 .meta-line { color: var(--muted); font-size: 15px; }
 .badge {

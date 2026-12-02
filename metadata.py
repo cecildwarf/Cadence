@@ -1,23 +1,42 @@
 """
 Cadence — metadata lookup via audnexus (public, no API key).
 
-Primary source: https://api.audnexus.com/books/<ASIN>
-  e.g. https://api.audnexus.com/books/B0C5NYVMW4
-Returns title, authors, narrators, description, series name /
-position, genres, release year, cover URL (image), chapters
-(when present), ASIN, etc.
+Public API: https://api.audnex.us — no account, no API key, no
+auth header on any endpoint Cadence uses. (The old host
+``api.audnexus.com`` is dead — it returns empty replies — and the
+old ``/books?title=`` search route 404s on the current API, so
+both were wrong here until 2026-12-02. The project now points
+new users at its successor AudiobookDB, but audnexus "remains
+online and maintained" per its README.)
 
-Fallback search: audnexus also exposes a search endpoint; we try
-``/books?title=<title>&author=<author>`` and take the first match.
-If both fail, the caller proceeds with manual fields — the lookup
-is never allowed to block a build. Every request, response status
-and fallback is logged by the caller (see app.py) so a failed
-lookup is visible, not silent.
+Primary source: https://api.audnex.us/books/<ASIN>
+  e.g. https://api.audnex.us/books/B00BW9HUF6 (Fyre)
+Returns title, authors, narrators, description, series name /
+position, genres, release year, cover URL (image), runtime
+(``runtimeLengthMin``), chapters (when present), ASIN, etc.
+Note the book endpoint does not always carry a series — for
+Fyre it returns ``series: null`` — and it returned no chapters
+for that book either. Those fields stay manual when absent.
+
+Fallback search: ``GET /books/search?q=<title> <author>`` and
+take the first match (verified live 2026-12-02: ``q=Fyre Angie
+Sage`` returns exactly the Fyre record). If both fail, the
+caller proceeds with manual fields — the lookup is never allowed
+to block a build. Every request, response status and fallback is
+logged by the caller (see app.py) so a failed lookup is visible,
+not silent.
+
+The chapters endpoint (``/chapters/<ASIN>``) is NOT used: on a
+self-hosted audnexus it needs registered Audible device
+credentials (ADP_TOKEN / PRIVATE_KEY), which Cadence has no
+business holding. The book endpoint's embedded chapters, when
+present, are all we need for the health check's runtime.
 
 audnexus field mapping (as returned by the API):
   title, authors: [{name}], narrators: [{name}],
-  series: [{name, position}], genres: [{name}],
-  releaseDate / publicationDate, description, image, chapters.
+  series: [{name, position}] (or null), genres: [{name}],
+  releaseDate / publicationDate, description, image, chapters,
+  runtimeLengthMin / runtimeLengthSec.
 """
 
 from __future__ import annotations
@@ -25,7 +44,7 @@ from __future__ import annotations
 import re
 import requests
 
-DEFAULT_API_URL = "https://api.audnexus.com"
+DEFAULT_API_URL = "https://api.audnex.us"
 TIMEOUT = 15
 
 _ASIN_RE = re.compile(r"(?<![A-Z0-9])(B0[A-Z0-9]{8})(?![A-Z0-9])", re.IGNORECASE)
@@ -210,14 +229,17 @@ def fetch_by_asin(asin: str, api_url: str = DEFAULT_API_URL) -> dict:
 
 
 def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL) -> dict:
-    """Best-effort title/author search. Raises on failure / no match."""
+    """Best-effort title/author search. Raises on failure / no match.
+
+    The current API's search is ``GET /books/search?q=<query>``
+    (one free-text query — title and author combined); the old
+    ``/books?title=`` route 404s, so it is not used.
+    """
     if not title:
         raise ValueError("No title supplied for metadata search")
-    url = f"{api_url.rstrip('/')}/books"
-    params = {"title": title}
-    if author:
-        params["author"] = author
-    resp = requests.get(url, params=params, timeout=TIMEOUT,
+    url = f"{api_url.rstrip('/')}/books/search"
+    query = " ".join(p for p in (title.strip(), author.strip()) if p)
+    resp = requests.get(url, params={"q": query}, timeout=TIMEOUT,
                         headers={"Accept": "application/json"})
     resp.raise_for_status()
     data = resp.json()

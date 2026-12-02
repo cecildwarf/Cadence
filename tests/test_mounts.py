@@ -36,7 +36,7 @@ def client(tmp_path, monkeypatch):
     app_mod.SETTINGS.update({
         "inbox_dir": "", "output_dir": "",
         "temp_dir": str(data_dir / "temp"), "bitrate": "96k",
-        "audnexus_url": "https://api.audnexus.com",
+        "audnexus_url": "https://api.audnex.us",
         "keep_originals": "processed", "timezone": "UTC",
     })
     flog.init_logging(str(data_dir))
