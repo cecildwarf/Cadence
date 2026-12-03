@@ -48,6 +48,23 @@ label { font-weight: 600; display: block; margin-top: 8px; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .row > * { flex: 1 1 auto; }
 .row > button { flex: 0 1 auto; }
+/* Sticky action bar: the process buttons stay pinned to the bottom
+   of the screen while scrolling a 200-row file list, instead of
+   sitting below it. Sticks while its tab is in view, returns to the
+   flow at the end of the tab. Safe-area padding keeps it clear of
+   the iPhone home bar; z-index keeps it above list rows (modals at
+   z-index 50 still cover it). The bottom padding on the two tabs is
+   scroll room equal to the bar height, so the final rows can be
+   scrolled fully clear of the stuck bar. */
+.sticky-actions {
+  position: sticky; bottom: 0; z-index: 20;
+  display: flex; gap: 8px; align-items: center;
+  margin: 16px -16px -16px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  background: var(--card); border-top: 1px solid var(--border);
+}
+.sticky-actions button { white-space: nowrap; }
+.sticky-actions #build-btn, .sticky-actions #cleanup-delete { flex: 1 1 auto; }
+#job-body, #tab-cleanup { padding-bottom: 84px; }
 nav.tabs { display: flex; gap: 8px; padding: 8px 12px; overflow-x: auto; }
 nav.tabs button { flex: 1 0 auto; white-space: nowrap; }
 .banner {

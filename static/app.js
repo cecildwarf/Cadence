@@ -439,7 +439,7 @@
         + (j.health.diagnoses || []).map((d) => "<li>" + esc(d) + "</li>").join("") + "</ul></div>";
     } else hb.classList.add("hidden");
     $("cancel-job-btn").classList.toggle("hidden", !["queued", "building", "created"].includes(j.status));
-    $("build-btn").textContent = j.status === "created" ? "🔨 Build .m4b (joins the queue)" : "🔨 Build .m4b (joins the queue)";
+    $("build-btn").textContent = "🔨 Build .m4b";
     const vissues = j.validation_issues || [];
     const warns = (j.warnings || []).filter((w) => !vissues.includes(w));
     $("sort-warnings").innerHTML = warns.length
@@ -464,7 +464,6 @@
     const hasChapters = ((j.metadata || {}).chapters || []).length > 0;
     $("rename-book-btn").disabled = !hasChapters;
     $("rename-book-btn").title = hasChapters ? "" : "No chapter list in the metadata for this book — use the numbered rename.";
-    $("text-job-log").href = "/logs/" + j.id + "/text";
     if (j.status === "building" || j.status === "queued") startPolling(); else stopPolling();
   }
 
@@ -695,7 +694,7 @@
   $("refresh-job-btn").addEventListener("click", async () => {
     if (!currentJob) return;
     const { data } = await api("/api/jobs/" + currentJob.id);
-    if (data && data.ok) { currentJob = data.job; renderJob(); loadJobLog(); }
+    if (data && data.ok) { currentJob = data.job; renderJob(); }
   });
 
   function startPolling() {
@@ -707,34 +706,12 @@
         const was = currentJob.status;
         currentJob = data.job;
         renderJob();
-        loadJobLog();
         if (["done", "failed", "cancelled"].includes(currentJob.status)) { stopPolling(); loadHealth(); }
         else if (was !== currentJob.status) loadHealth();
       }
     }, 2000);
   }
   function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
-  async function loadJobLog() {
-    if (!currentJob) return;
-    const res = await fetch("/api/jobs/" + currentJob.id + "/log?format=text");
-    $("job-log").textContent = await res.text() || "No log lines yet.";
-  }
-  $("copy-job-log").addEventListener("click", async (e) => {
-    if (!currentJob) return;
-    const res = await fetch("/api/jobs/" + currentJob.id + "/log?format=pasteable");
-    await copyText(await res.text(), $("copy-msg"));
-    flashCopied(e.currentTarget);
-  });
-  $("copy-job-error").addEventListener("click", async (e) => {
-    if (!currentJob) return;
-    const res = await fetch("/api/jobs/" + currentJob.id + "/log?format=last-error");
-    await copyText(await res.text(), $("copy-msg"));
-    flashCopied(e.currentTarget);
-  });
-  $("download-job-log").addEventListener("click", () => {
-    if (!currentJob) return;
-    window.location = "/api/jobs/" + currentJob.id + "/log?download=1";
-  });
   // Live missing-field highlight as metadata is typed.
   $("tab-job").addEventListener("input", (e) => {
     if (METADATA_FIELDS.includes(e.target.id)) {
@@ -772,7 +749,7 @@
         + (j.originals_warning ? "<div class='banner warn'><strong>⚠ Done with a warning:</strong> " + esc(j.originals_warning) + "</div>" : "")
         + "<div class='row'><button class='secondary' data-edit='1'>✏️ Edit</button>"
         + "<button class='danger' data-cancel='1'>" + (j.status === "building" ? "✕ Cancel" : "✕ Clear") + "</button></div>";
-      li.querySelector("[data-edit]").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); loadJobLog(); });
+      li.querySelector("[data-edit]").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); });
       li.querySelector("[data-cancel]").addEventListener("click", async () => {
         if (j.status === "building") {
           if (!confirm("Cancel the running encode? Partial output is deleted; source files are not touched.")) return;
@@ -1089,7 +1066,7 @@
             : j.status === "needs_health_review"
               ? "<button data-review='1'>🩺 Open in Health check</button>"
               : "<button class='danger' data-clear='1'>✕ Clear</button>") + "</div>";
-      li.querySelector("button.secondary").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); loadJobLog(); });
+      li.querySelector("button.secondary").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); });
       const reviewBtn = li.querySelector("[data-review]");
       if (reviewBtn) reviewBtn.addEventListener("click", () => showTab("review"));
       const cancelBtn = li.querySelector("[data-cancel]");

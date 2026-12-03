@@ -87,13 +87,16 @@
     <p id="cleanup-msg" class="hint" role="status"></p>
     <h3>Safe to delete</h3>
     <ul class="clean" id="cleanup-safe-list"></ul>
-    <div class="row">
-      <button id="cleanup-delete" class="danger">🗑 Delete safe items</button>
-    </div>
     <h3>Needs review — not safe to delete</h3>
     <ul class="clean" id="cleanup-review-list"></ul>
     <h3>Kept items</h3>
     <ul class="clean" id="cleanup-kept-list"></ul>
+    <!-- Sticky action bar: Delete stays reachable while scrolling
+         the safe list, instead of sitting below it. Same button
+         (same ID/handler), moved here. -->
+    <div class="sticky-actions">
+      <button id="cleanup-delete" class="danger">🗑 Delete safe items</button>
+    </div>
   </section>
 
   <!-- CURRENT BOOK / JOB -->
@@ -151,18 +154,13 @@
       </div>
       <div id="confidence-summary"></div>
       <ul class="clean" id="file-list"></ul>
-      <div class="row">
+      <!-- Sticky action bar: Build / Cancel / Refresh stay reachable
+           while scrolling a 200-row file list, instead of sitting
+           below it. Same buttons (same IDs/handlers), moved here. -->
+      <div class="sticky-actions">
         <button id="build-btn">🔨 Build .m4b</button>
-        <button id="cancel-job-btn" class="danger hidden">✕ Cancel this job</button>
-        <button id="refresh-job-btn" class="secondary">↻ Refresh status</button>
-      </div>
-      <h3>Progress</h3>
-      <pre class="log" id="job-log">No build running yet.</pre>
-      <div class="row">
-        <button id="copy-job-log" class="secondary">📋 Copy log</button>
-        <button id="copy-job-error" class="secondary">📋 Copy last error only</button>
-        <a id="text-job-log" href="#" target="_blank"><button class="secondary" type="button">📄 Plain-text view</button></a>
-        <button id="download-job-log" class="secondary">⬇ Download .log</button>
+        <button id="cancel-job-btn" class="danger hidden">✕ Cancel</button>
+        <button id="refresh-job-btn" class="secondary">↻ Refresh</button>
       </div>
     </div>
   </section>
