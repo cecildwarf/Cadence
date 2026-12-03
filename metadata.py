@@ -174,6 +174,23 @@ def _fetch_chapters(asin: str, api_url: str) -> list:
         return []
 
 
+def _normalise_chapters(raw: list | None) -> list[dict]:
+    """Raw audnexus chapter entries -> Cadence's chapter shape
+    ({title, start, length, start_sec, length_sec})."""
+    chapters = []
+    for ch in raw or []:
+        if isinstance(ch, dict):
+            start_sec, length_sec = _chapter_seconds(ch)
+            chapters.append({
+                "title": ch.get("title", ""),
+                "start": ch.get("startTimeMs", ch.get("start", 0)),
+                "length": ch.get("lengthMs", ch.get("length", 0)),
+                "start_sec": start_sec,
+                "length_sec": length_sec,
+            })
+    return chapters
+
+
 def normalise(book: dict) -> dict:
     """Flatten one audnexus book object into Cadence's metadata shape."""
     series_name, series_pos = "", ""
@@ -197,17 +214,7 @@ def normalise(book: dict) -> dict:
             year = str(val)[:4]
             break
 
-    chapters = []
-    for ch in book.get("chapters") or []:
-        if isinstance(ch, dict):
-            start_sec, length_sec = _chapter_seconds(ch)
-            chapters.append({
-                "title": ch.get("title", ""),
-                "start": ch.get("startTimeMs", ch.get("start", 0)),
-                "length": ch.get("lengthMs", ch.get("length", 0)),
-                "start_sec": start_sec,
-                "length_sec": length_sec,
-            })
+    chapters = _normalise_chapters(book.get("chapters"))
 
     runtime_seconds = _runtime_seconds(book)
     if runtime_seconds is None and chapters:
@@ -264,12 +271,15 @@ def fetch_by_asin(asin: str, api_url: str = DEFAULT_API_URL) -> dict:
     return result
 
 
-def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL) -> dict:
-    """Best-effort title/author search. Raises on failure / no match.
+def search_all(title: str, author: str = "",
+               api_url: str = DEFAULT_API_URL) -> list[dict]:
+    """All matches for a title/author search, normalised, best first
+    as the API returns them. Chapters are NOT fetched here — the
+    caller fetches them for the one edition it actually picks (see
+    search_best), so a 5-edition search costs one request, not six.
 
-    The current API's search is ``GET /books/search?q=<query>``
-    (one free-text query — title and author combined); the old
-    ``/books?title=`` route 404s, so it is not used.
+    Raises on failure / no match. The search endpoint may return a
+    list or a single object.
     """
     if not title:
         raise ValueError("No title supplied for metadata search")
@@ -279,15 +289,88 @@ def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL) -> dict
                         headers={"Accept": "application/json"})
     resp.raise_for_status()
     data = resp.json()
-    # The search endpoint may return a list or a single object.
     if isinstance(data, list):
-        if not data:
-            raise ValueError(f"audnexus: no match for title '{title}'")
-        book = data[0]
+        books = data
     elif isinstance(data, dict) and data.get("title"):
-        book = data
+        books = [data]
     else:
+        books = []
+    if not books:
         raise ValueError(f"audnexus: no match for title '{title}'")
+    return [normalise(b) for b in books if isinstance(b, dict)
+            and b.get("title")]
+
+
+def pick_best_edition(candidates: list[dict], duration_sec: float,
+                      file_count: int | None = None) -> dict | None:
+    """Pick the edition whose narration matches the files being
+    processed. The same book is often re-recorded with a different
+    narrator, and the readings run at different paces — so the
+    runtime is the strongest clue, and the file count a weak second
+    one (a CD-rip book's file count is often close to its chapter
+    count). Returns the best candidate, or None when even the
+    closest runtime is more than 25% off — then the search matched
+    the wrong book, and the caller moves on without it rather than
+    stamping the wrong narrator/chapters on the file.
+    """
+    duration = float(duration_sec or 0)
+    if not candidates or duration <= 0:
+        return None
+    scored = []
+    for cand in candidates:
+        runtime = cand.get("runtime_seconds") or 0
+        if not runtime:
+            continue
+        rel = abs(float(runtime) - duration) / duration
+        if rel > 0.25:
+            continue
+        file_gap = None
+        if file_count:
+            file_gap = abs(len(cand.get("chapters") or []) - file_count)
+        scored.append((rel, file_gap if file_gap is not None else 10 ** 9,
+                       cand))
+    if not scored:
+        return None
+    scored.sort(key=lambda s: (s[0], s[1]))
+    return scored[0][2]
+
+
+def search_best(title: str, author: str = "", duration_sec: float = 0,
+                file_count: int | None = None,
+                api_url: str = DEFAULT_API_URL) -> dict:
+    """Search, then keep the edition that matches the files (see
+    pick_best_edition) — with its chapter list fetched. Raises when
+    nothing matches: the caller treats that as 'no lookup, move on',
+    never as a blocker.
+    """
+    candidates = search_all(title, author, api_url)
+    best = pick_best_edition(candidates, duration_sec, file_count)
+    if best is None:
+        raise ValueError(
+            f"audnexus: no edition of '{title}' matches a "
+            f"{duration_sec:.0f}s file closely enough to trust")
+    if not best.get("chapters") and best.get("asin"):
+        best["chapters"] = _normalise_chapters(
+            _fetch_chapters(best["asin"], api_url))
+        # Chapters can also supply the runtime when the record lacks it.
+        if not best.get("runtime_seconds") and best["chapters"]:
+            total = sum(c.get("length_sec") or 0 for c in best["chapters"])
+            if total > 0:
+                best["runtime_seconds"] = total
+                best["runtime_minutes"] = total / 60.0
+    return best
+
+
+def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL) -> dict:
+    """Best-effort title/author search. Raises on failure / no match.
+
+    The current API's search is ``GET /books/search?q=<query>``
+    (one free-text query — title and author combined); the old
+    ``/books?title=`` route 404s, so it is not used.
+    """
+    candidates = search_all(title, author, api_url)
+    book = candidates[0]
     if not book.get("chapters") and book.get("asin"):
-        book["chapters"] = _fetch_chapters(book["asin"], api_url)
-    return normalise(book)
+        book["chapters"] = _normalise_chapters(
+            _fetch_chapters(book["asin"], api_url))
+    return book

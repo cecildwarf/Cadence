@@ -2,7 +2,8 @@
 single-file auto-queue and folder-select routing.
 
 Routing rule under test:
-  1 file  -> auto-queued (status 'queued', no review)
+  1 file with confirmed title/author -> auto-queued (no review)
+  1 file with no tags / no lookup match -> review flow
   >1 file -> review flow (status 'created', needs_review)
   0 files -> 400, no job created at all
 """
@@ -20,6 +21,19 @@ import app as app_mod
 import build as build_mod
 import cadence_logging as flog
 import cadence_queue as queue_mod
+import metadata as meta_mod
+
+
+def _no_lookup(monkeypatch):
+    """No network in these tests: the metadata lookup always
+    misses, so single-file routing is decided by the file's own
+    tags alone."""
+    monkeypatch.setattr(meta_mod, "fetch_by_asin",
+                        lambda asin, url="": (_ for _ in ()).throw(
+                            ValueError("no match")))
+    monkeypatch.setattr(meta_mod, "search_best",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            ValueError("no match")))
 
 
 def _tone_mp3(path: str, seconds: int = 2, freq: int = 440) -> None:
@@ -53,11 +67,23 @@ def client(tmp_path, monkeypatch):
         "inbox_dir": str(inbox), "output_dir": str(out),
         "temp_dir": str(data_dir / "temp"), "timezone": "UTC",
     })
+    _no_lookup(monkeypatch)
     flog.init_logging(str(data_dir))
     flog.set_timezone("UTC")
     yield app_mod.app.test_client(), tmp_path
     app_mod.SETTINGS.clear()
     app_mod.SETTINGS.update(saved_settings)
+
+
+def _tag(path: str, title: str) -> None:
+    """Embedded title/author, so the file passes single-file
+    validation on its own tags."""
+    from mutagen.id3 import ID3, TIT2, TPE1, TPE2
+    tags = ID3()
+    tags.add(TIT2(encoding=3, text=title))
+    tags.add(TPE1(encoding=3, text="Test Narrator"))
+    tags.add(TPE2(encoding=3, text="Test Author"))
+    tags.save(path)
 
 
 def _book(client, tmp_path, name, nfiles, seconds=2):
@@ -66,13 +92,17 @@ def _book(client, tmp_path, name, nfiles, seconds=2):
     for i in range(1, nfiles + 1):
         # Distinct file titles per book: two books must never guess
         # the same title, or they'd collide on one Plex output path.
-        _tone_mp3(str(folder / f"{name} {i:02d}.mp3"), seconds=seconds)
+        path = str(folder / f"{name} {i:02d}.mp3")
+        _tone_mp3(path, seconds=seconds)
+        _tag(path, name)
     return folder
 
 
 # --- routing (requirement 4 + 5) -------------------------------------------
 
 def test_single_file_folder_auto_queues(client):
+    """A single file WITH its title/author in the tags queues
+    straight away — validation passes, only converting is left."""
     c, tmp_path = client
     _book(c, tmp_path, "Solo Book", 1)
     resp = c.post("/api/jobs", json={"folder": "Solo Book"})
@@ -85,6 +115,23 @@ def test_single_file_folder_auto_queues(client):
     assert job["progress_pct"] == 0 and job["stage"] == "queued"
     assert job["queue_position"] == 1
     assert len(job["files"]) == 1
+
+
+def test_untagged_single_file_folder_goes_to_review(client):
+    """A single file with NO tags has no confirmed metadata — it
+    goes to review to fix first instead of queueing blind."""
+    c, tmp_path = client
+    folder = tmp_path / "inbox" / "Mystery Book"
+    folder.mkdir(parents=True)
+    _tone_mp3(str(folder / "mystery.mp3"))
+    resp = c.post("/api/jobs", json={"folder": "Mystery Book"})
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["route"] == "review"
+    job = body["job"]
+    assert job["status"] == "created"
+    assert job["needs_review"] is True
+    assert job["validation_issues"]
 
 
 def test_multi_file_folder_goes_to_review(client):
@@ -111,8 +158,12 @@ def test_empty_folder_creates_no_job(client):
 
 
 def test_single_file_pick_auto_queues(client):
+    """A lone file picked on its own, WITH its title/author in the
+    tags, queues straight away."""
     c, tmp_path = client
-    _tone_mp3(str(tmp_path / "inbox" / "Lone File.mp3"))
+    path = str(tmp_path / "inbox" / "Lone File.mp3")
+    _tone_mp3(path)
+    _tag(path, "Lone File")
     resp = c.post("/api/jobs", json={"file": "Lone File.mp3"})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert resp.get_json()["route"] == "auto_queue"

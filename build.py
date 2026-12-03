@@ -89,12 +89,83 @@ def probe(path: str) -> dict:
     }
 
 
-def write_ffmetadata(chapters: list[dict], path: str) -> None:
-    """Write an ffmetadata file: one [CHAPTER] per input file."""
+def probe_chapters(path: str) -> list[dict]:
+    """Embedded chapters of one file via ffprobe.
+
+    Returns [{title, start_sec, length_sec}] in time order, or []
+    when the file has none. Never raises — a file without chapters
+    is normal, not an error (the caller decides what to do about
+    it). A chapter with no title gets "Chapter N".
+    """
+    cmd = ["ffprobe", "-v", "error", "-show_chapters", "-of", "json", path]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return []
+    chapters = []
+    for i, ch in enumerate(data.get("chapters") or []):
+        try:
+            start = float(ch.get("start_time") or 0)
+            end = float(ch.get("end_time") or 0)
+        except (TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        tags = ch.get("tags") or {}
+        title = (tags.get("title") or "").strip() or f"Chapter {i + 1}"
+        chapters.append({"title": title, "start_sec": start,
+                         "length_sec": end - start})
+    chapters.sort(key=lambda c: c["start_sec"])
+    return chapters
+
+
+def probe_format_tags(path: str) -> dict:
+    """The file's own global tags via ffprobe (title, artist,
+    album_artist, genre, date, description, ...). Returns {} on any
+    failure — tags are never load-bearing here, they are only
+    carried through a chapter rewrite so it cannot wipe them."""
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "format_tags",
+           "-of", "json", path]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+    tags = (data.get("format") or {}).get("tags") or {}
+    return {str(k): str(v) for k, v in tags.items() if v is not None}
+
+
+def write_ffmetadata(chapters: list[dict], path: str,
+                     metadata: dict | None = None) -> None:
+    """Write an ffmetadata file: one [CHAPTER] per entry, plus the
+    file's global tags when ``metadata`` is given (so a chapter
+    rewrite keeps the title/author instead of wiping them).
+
+    Each chapter is {title, duration} or {title, start_sec,
+    length_sec}; chapters are assumed contiguous, so durations
+    alone fix the boundaries.
+    """
     lines = [";FFMETADATA1"]
+    for key, value in (metadata or {}).items():
+        if value is None or str(value) == "":
+            continue
+        clean = str(value).replace("\n", " ").replace("=", "-")
+        lines.append(f"{key}={clean}")
     start_ms = 0
     for ch in chapters:
-        dur_ms = int(round(float(ch["duration"]) * 1000))
+        dur = ch.get("length_sec", ch.get("duration"))
+        dur_ms = int(round(float(dur or 0) * 1000))
         end_ms = start_ms + dur_ms
         title = (ch.get("title") or "Chapter").replace("\n", " ").replace("=", "-")
         lines.append("[CHAPTER]")
@@ -105,6 +176,56 @@ def write_ffmetadata(chapters: list[dict], path: str) -> None:
         start_ms = end_ms
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+
+
+def rewrite_chapters(src: str, chapters: list[dict], dest: str,
+                     temp_dir: str, log=None) -> dict:
+    """Rewrite one file's chapter list in place (via a staging
+    file): stream-copy audio/video, replace chapters + global tags
+    from an ffmetadata file. No re-encode — this is a remux, so it
+    runs in seconds. The source's own tags are carried through, so
+    the file keeps its title/author/cover.
+
+    Returns {"duration", "size", "chapters": n}. Raises BuildError
+    on failure; ``dest`` is never left partial.
+    """
+    def _log(stage, level, msg, **kw):
+        if log is not None:
+            log(stage, level, msg, **kw)
+
+    if not chapters:
+        raise BuildError("rewrite_chapters called with no chapters.")
+    if not os.path.exists(src):
+        raise BuildError(f"Input file missing for chapter rewrite: {src}")
+    os.makedirs(temp_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    tmp_meta = os.path.join(temp_dir, "rewrite-ffmetadata.txt")
+    tags = probe_format_tags(src)
+    write_ffmetadata(chapters, tmp_meta, metadata=tags)
+    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error",
+           "-i", src, "-i", tmp_meta,
+           "-map", "0:a", "-map", "0:v?", "-map_metadata", "1",
+           "-map_chapters", "1", "-c", "copy",
+           "-f", "mp4", dest]
+    _log("build", "INFO",
+         f"Rewriting chapters ({len(chapters)}) on {os.path.basename(src)} "
+         f"(stream-copy, no re-encode)")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    except FileNotFoundError as exc:
+        raise BuildError(f"ffmpeg not found on this system: {exc}") from exc
+    if proc.returncode != 0:
+        raise BuildError(
+            f"ffmpeg chapter rewrite failed for {src} "
+            f"(exit {proc.returncode}): {proc.stderr.strip()[-2000:]}")
+    info = probe(dest)
+    got = probe_chapters(dest)
+    if len(got) != len(chapters):
+        raise BuildError(
+            f"Chapter rewrite wrote {len(got)} chapters, expected "
+            f"{len(chapters)} — refusing to trust {dest}")
+    return {"duration": info["duration"], "size": info["size"],
+            "chapters": len(got)}
 
 
 def write_concat_list(files: list[str], path: str) -> None:
@@ -118,11 +239,20 @@ def write_concat_list(files: list[str], path: str) -> None:
 def build_m4b(files: list[dict], metadata: dict, output_path: str,
               temp_dir: str, bitrate: str = "96k",
               log=None, progress_callback=None, cancel_check=None,
-              register_proc=None) -> dict:
+              register_proc=None,
+              chapters: list[dict] | None = None) -> dict:
     """Merge ``files`` (in confirmed order) into one .m4b.
 
     files: [{path, duration, codec, sample_rate, chapter_title}]
     metadata: title/author/narrator/genre/year/description/cover_path
+    chapters: when given, the REAL chapter list for the finished
+        file ({title, duration} or {title, start_sec, length_sec})
+        — used for single-file builds, where one chapter per file
+        would flatten a whole book into a single "Chapter 1". It is
+        only trusted when its total is within 10% of the input
+        duration; otherwise the per-file fallback below is used.
+        Multi-file builds pass nothing and keep one chapter per
+        file (the rename flow already makes those titles accurate).
     log: callable(job-less) — log_event partial from app.py; if None,
          steps are not logged (tests use this path).
     progress_callback: callable(fraction 0.0-1.0) — called from REAL
@@ -153,7 +283,26 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
     os.makedirs(temp_dir, exist_ok=True)
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
+    # Chapters for the finished file: a supplied real list (single
+    # file) when its total matches the input, else one chapter per
+    # input file — the fallback that used to flatten a single .m4b
+    # into one giant "Chapter 1".
     total_in = sum(float(f["duration"]) for f in files)
+    if chapters:
+        supplied_total = sum(float(c.get("length_sec", c.get("duration") or 0))
+                             for c in chapters)
+        if supplied_total > 0 and abs(supplied_total - total_in) / max(total_in, 1) <= 0.10:
+            chapters = [{"title": c.get("title") or "Chapter",
+                         "duration": float(c.get("length_sec", c.get("duration") or 0))}
+                        for c in chapters]
+        else:
+            chapters = None
+    if not chapters:
+        chapters = [{
+            "title": f.get("chapter_title") or f"Chapter {i + 1}",
+            "duration": float(f["duration"]),
+        } for i, f in enumerate(files)]
+
     _log("build", "INFO",
          f"Starting merge of {len(files)} files, "
          f"total input duration {total_in:.1f}s, target {output_path}")
@@ -167,11 +316,6 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
         for f in files
     )
     sample_rate = str(files[0].get("sample_rate") or 44100)
-
-    chapters = [{
-        "title": f.get("chapter_title") or f"Chapter {i + 1}",
-        "duration": float(f["duration"]),
-    } for i, f in enumerate(files)]
 
     tmp_meta = os.path.join(temp_dir, "ffmetadata.txt")
     tmp_list = os.path.join(temp_dir, "concat.txt")

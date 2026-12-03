@@ -2,7 +2,10 @@
 Cadence — queue routing + progress maths (pure logic, no Flask).
 
 Queue rules (also stated in the UI + README, keep in sync):
-  * 1 audio file  -> auto-queue straight away (no sorting to do).
+  * 1 audio file  -> validated first (see single_file): a complete
+    .m4b (its own title + author + cover) is placed in Plex as-is
+    with no encode, a file with confirmed title/author queues for
+    converting, and a file with gaps goes to review to fix first.
   * >1 files      -> organisation/review flow first (auto-sort + reorder).
   * 0 files       -> no job at all, clear message.
 

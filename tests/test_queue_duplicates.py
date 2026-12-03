@@ -25,6 +25,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app as app_mod
 import cadence_logging as flog
+import metadata as meta_mod
+
+
+def _no_lookup(monkeypatch):
+    """No network in these tests: the metadata lookup always
+    misses, so single-file routing is decided by the file's own
+    tags alone."""
+    monkeypatch.setattr(meta_mod, "fetch_by_asin",
+                        lambda asin, url="": (_ for _ in ()).throw(
+                            ValueError("no match")))
+    monkeypatch.setattr(meta_mod, "search_best",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            ValueError("no match")))
 
 
 def _tone_mp3(path: str, seconds: int = 2) -> None:
@@ -56,6 +69,7 @@ def client(tmp_path, monkeypatch):
         "inbox_dir": str(inbox), "output_dir": str(out),
         "temp_dir": str(data_dir / "temp"), "timezone": "UTC",
     })
+    _no_lookup(monkeypatch)
     flog.init_logging(str(data_dir))
     flog.set_timezone("UTC")
     yield app_mod.app.test_client(), tmp_path
@@ -63,11 +77,24 @@ def client(tmp_path, monkeypatch):
     app_mod.SETTINGS.update(saved_settings)
 
 
+def _tag(path: str, title: str) -> None:
+    """Embedded title/author, so the file passes single-file
+    validation on its own tags."""
+    from mutagen.id3 import ID3, TIT2, TPE1, TPE2
+    tags = ID3()
+    tags.add(TIT2(encoding=3, text=title))
+    tags.add(TPE1(encoding=3, text="Test Narrator"))
+    tags.add(TPE2(encoding=3, text="Test Author"))
+    tags.save(path)
+
+
 def _book(tmp_path, name, nfiles):
     folder = tmp_path / "inbox" / name
     folder.mkdir(parents=True)
     for i in range(1, nfiles + 1):
-        _tone_mp3(str(folder / f"{name} {i:02d}.mp3"))
+        path = str(folder / f"{name} {i:02d}.mp3")
+        _tone_mp3(path)
+        _tag(path, name)
     return folder
 
 

@@ -69,6 +69,7 @@ import cadence_queue as queue_mod
 import health as health_mod
 import metadata as meta_mod
 import plex_output
+import single_file as single_mod
 from sort import auto_sort
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -793,7 +794,10 @@ def _queue_loop() -> None:
                             continue
                         _clear_waiting(nxt["id"])
                         _set_job_status(nxt["id"], "building", "scanning", 0)
-                        _run_build(nxt["id"])
+                        if nxt.get("direct_place"):
+                            _place_direct(nxt["id"])
+                        else:
+                            _run_build(nxt["id"])
                     _refresh_queue_positions()
                     continue
             time.sleep(QUEUE_POLL_SECONDS)
@@ -1291,36 +1295,69 @@ def _create_job_record(folder: str) -> tuple[dict, str]:
         flog.log_warn(job_id, "sort", f"Auto-sort warning: {w}", outcome="warning")
     route = queue_mod.route_for_count(len(files))
     metadata: dict = {"title": os.path.basename(folder.rstrip("/"))}
+    validation_issues: list[str] = []
+    direct_place = False
     if route == "auto_queue":
-        # One file needs no sorting — guess the metadata from its
-        # name now (ASIN lookup runs at build time, in the Metadata
-        # stage); every field stays editable from the queue row
-        # until the job starts.
-        guess = queue_mod.guess_metadata_from_name(result["ordered"][0]["name"])
-        metadata = {**metadata, **{k: v for k, v in guess.items() if v}}
-        metadata["source"] = "filename-guess"
+        # One file needs no sorting — but it still needs
+        # validating, exactly like a lone file picked on its own:
+        # a complete .m4b is placed as-is, a file with gaps goes
+        # to review instead of straight to the queue.
+        single_path = result["ordered"][0]["path"]
+        validation = single_mod.validate_single_file(
+            single_path, SETTINGS.get("audnexus_url", ""))
+        route = validation["route"]
+        direct_place = route == "direct"
+        validation_issues = validation["issues"]
+        for issue in validation_issues:
+            flog.log_warn(job_id, "scan",
+                          f"Single-file validation: {issue}",
+                          outcome="warning")
+        metadata = validation["metadata"]
+        result["ordered"][0]["embedded_chapters"] = \
+            validation["embedded_chapters"]
         result["ordered"][0]["reason"] = "Single file — no sorting needed"
         result["ordered"][0]["confidence"] = "high"
     job = {"id": job_id, "status": "created", "folder": folder,
            "created": datetime.now(timezone.utc).isoformat(),
-           "files": result["ordered"], "warnings": result["warnings"],
+           "files": result["ordered"],
+           "warnings": list(result["warnings"]) + validation_issues,
+           "validation_issues": validation_issues,
            "sort_summary": result["summary"],
            "metadata": metadata,
            "metadata_source": metadata.get("source", "folder-name"),
-           "auto_queued": route == "auto_queue",
+           "auto_queued": route in ("direct", "auto_queue"),
            "needs_review": route == "review",
-           "progress_pct": 0, "stage": "queued" if route == "auto_queue" else "created",
+           "direct_place": direct_place,
+           "progress_pct": 0,
+           "stage": "queued" if route in ("direct", "auto_queue") else "created",
            "queue_position": None, "cancel_requested": False,
            "error": "", "cancelled_reason": ""}
     save_job(job)
     return job, route
 
 
-def _create_single_file_job(path: str) -> dict:
-    """A lone audio file picked on its own: one-file job, queued."""
+def _create_single_file_job(path: str) -> tuple[dict, str]:
+    """A lone audio file picked on its own. Validated first (see
+    single_file.validate_single_file) — returns (job, route) where
+    route is "direct" (complete .m4b, placed as-is), "auto_queue"
+    (needs only converting) or "review" (metadata missing or
+    something else wrong — fix it in Current book first)."""
     folder = os.path.dirname(path)
     job_id = uuid.uuid4().hex[:12]
     flog.log_info(job_id, "scan", f"Single-file job for {path}")
+    validation = single_mod.validate_single_file(
+        path, SETTINGS.get("audnexus_url", ""))
+    route = validation["route"]
+    meta = validation["metadata"]
+    for issue in validation["issues"]:
+        flog.log_warn(job_id, "scan", f"Single-file validation: {issue}",
+                      outcome="warning")
+    if validation["route"] == "direct":
+        flog.log_info(job_id, "scan",
+                      f"Single file is a complete .m4b "
+                      f"('{meta.get('title')}' by {meta.get('author')}) — "
+                      f"will be placed in Plex as-is, no build.",
+                      outcome="success")
     tags = read_tags(path)
     try:
         info = build_mod.probe(path)
@@ -1331,6 +1368,7 @@ def _create_single_file_job(path: str) -> dict:
                  "track": tags.get("track"), "disc": tags.get("disc"),
                  "guessed_position": 1, "confidence": "high",
                  "reason": "Single file — no sorting needed",
+                 "embedded_chapters": validation["embedded_chapters"],
                  "outcome": "probed OK"}
     except build_mod.BuildError as exc:
         entry = {"path": path, "name": os.path.basename(path),
@@ -1340,24 +1378,27 @@ def _create_single_file_job(path: str) -> dict:
                  "track": tags.get("track"), "disc": tags.get("disc"),
                  "guessed_position": 1, "confidence": "high",
                  "reason": "Single file — no sorting needed",
+                 "embedded_chapters": validation["embedded_chapters"],
                  "outcome": f"PROBE FAILED: {exc}"}
         flog.log_error(job_id, "scan",
                        f"Probe FAILED for {os.path.basename(path)}: {exc}",
                        filename=os.path.basename(path), outcome="FAIL")
-    guess = queue_mod.guess_metadata_from_name(os.path.basename(path))
     job = {"id": job_id, "status": "created", "folder": folder,
            "created": datetime.now(timezone.utc).isoformat(),
-           "files": [entry], "warnings": [], "sort_summary": {},
-           "metadata": {**{"title": os.path.splitext(os.path.basename(path))[0]},
-                        **{k: v for k, v in guess.items() if v},
-                        "source": "filename-guess"},
-           "metadata_source": "filename-guess",
-           "auto_queued": True, "needs_review": False,
-           "progress_pct": 0, "stage": "queued",
+           "files": [entry], "warnings": validation["issues"],
+           "validation_issues": validation["issues"],
+           "sort_summary": {},
+           "metadata": meta,
+           "metadata_source": validation["metadata_source"],
+           "auto_queued": route in ("direct", "auto_queue"),
+           "needs_review": route == "review",
+           "direct_place": route == "direct",
+           "progress_pct": 0,
+           "stage": "queued" if route in ("direct", "auto_queue") else "created",
            "queue_position": None, "cancel_requested": False,
            "error": "", "cancelled_reason": ""}
     save_job(job)
-    return job
+    return job, route
 
 
 # ---------------------------------------------------------------------------
@@ -1811,8 +1852,23 @@ def jobs_api():
         if dup is not None:
             return jsonify({"ok": False, "error": _duplicate_message(dup),
                             "duplicate_job_id": dup["id"]}), 400
-        job = _create_single_file_job(path)
+        job, route = _create_single_file_job(path)
+        if route == "review":
+            flog.log_info(job["id"], "queue",
+                          f"Single file needs review first: "
+                          f"{os.path.basename(path)} — "
+                          + "; ".join(job.get("validation_issues") or []),
+                          filename=os.path.basename(path), outcome="warning")
+            return jsonify({"ok": True, "job": _with_live_position(job),
+                            "route": "review"})
         job = _enqueue_job(job)
+        if route == "direct":
+            flog.log_info(job["id"], "queue",
+                          f"Single .m4b queued for as-is placement: "
+                          f"{os.path.basename(path)}",
+                          filename=os.path.basename(path), outcome="success")
+            return jsonify({"ok": True, "job": _with_live_position(job),
+                            "route": "direct"})
         flog.log_info(job["id"], "queue",
                       f"Single file auto-queued: {os.path.basename(path)} "
                       f"(1 file — no sorting needed).",
@@ -1833,14 +1889,20 @@ def jobs_api():
         # Empty folder: clear error, NO empty job is created.
         flog.log_warn(None, "scan", str(exc), outcome="FAIL")
         return jsonify({"ok": False, "error": str(exc)}), 400
-    if route == "auto_queue":
+    if route in ("auto_queue", "direct"):
         job = _enqueue_job(job)
-        flog.log_info(job["id"], "queue",
-                      f"Folder auto-queued: {folder} "
-                      f"(exactly 1 audio file — no sorting needed).",
-                      outcome="success")
+        if route == "direct":
+            flog.log_info(job["id"], "queue",
+                          f"Folder holds one complete .m4b — queued for "
+                          f"as-is placement: {folder}",
+                          outcome="success")
+        else:
+            flog.log_info(job["id"], "queue",
+                          f"Folder auto-queued: {folder} "
+                          f"(exactly 1 audio file — no sorting needed).",
+                          outcome="success")
         return jsonify({"ok": True, "job": _with_live_position(job),
-                        "route": "auto_queue"})
+                        "route": route})
     return jsonify({"ok": True, "job": _with_live_position(job),
                     "route": "review"})
 
@@ -2111,11 +2173,25 @@ def queue_bulk_api():
                                 "error": _duplicate_message(dup),
                                 "job_id": dup["id"]})
                 continue
-            job = _create_single_file_job(path)
+            job, route = _create_single_file_job(path)
+            if route == "review":
+                review_n += 1
+                results.append({"item": rel, "route": "review",
+                                "job_id": job["id"],
+                                "title": (job.get("metadata") or {}).get("title"),
+                                "note": "Needs review first — "
+                                        + "; ".join(job.get("validation_issues") or [])})
+                continue
             job = _enqueue_job(job)
             queued_n += 1
-            results.append({"item": rel, "route": "auto_queue", "job_id": job["id"],
-                            "title": (job.get("metadata") or {}).get("title")})
+            if route == "direct":
+                results.append({"item": rel, "route": "direct",
+                                "job_id": job["id"],
+                                "title": (job.get("metadata") or {}).get("title"),
+                                "note": "Already a complete .m4b — will be placed in Plex as-is."})
+            else:
+                results.append({"item": rel, "route": "auto_queue", "job_id": job["id"],
+                                "title": (job.get("metadata") or {}).get("title")})
             continue
         rel = str(item.get("folder") or "").strip()
         folder = _resolve_source_path(rel)
@@ -2137,16 +2213,21 @@ def queue_bulk_api():
                           f"Bulk queue skipped empty folder {rel}: {exc}",
                           outcome="warning")
             continue
-        if route == "auto_queue":
+        if route in ("auto_queue", "direct"):
             job = _enqueue_job(job)
             queued_n += 1
-            results.append({"item": rel, "route": "auto_queue", "job_id": job["id"],
-                            "title": (job.get("metadata") or {}).get("title")})
+            results.append({"item": rel, "route": route, "job_id": job["id"],
+                            "title": (job.get("metadata") or {}).get("title"),
+                            "note": ("Already a complete .m4b — will be placed "
+                                     "in Plex as-is.") if route == "direct" else ""})
         else:
             review_n += 1
             results.append({"item": rel, "route": "review", "job_id": job["id"],
                             "title": (job.get("metadata") or {}).get("title"),
-                            "note": "Needs order review — open it from the queue to check, then confirm."})
+                            "note": ("Needs review first — "
+                                     + "; ".join(job.get("validation_issues") or []))
+                                    if job.get("validation_issues") else
+                                    "Needs order review — open it from the queue to check, then confirm."})
     flog.log_info(None, "queue",
                   f"Bulk queue: {len(items)} item(s) picked — {queued_n} auto-queued, "
                   f"{review_n} need order review, "
@@ -2670,6 +2751,239 @@ def _move_originals_to_processed(job_id: str, files: list[dict],
 # Build runner (called by the queue runner, one job at a time)
 # ---------------------------------------------------------------------------
 
+def _place_direct(job_id: str):
+    """Place a validated single .m4b in Plex as-is — no ffmpeg
+    encode. The file was already proven complete at intake (its own
+    title + author + cover); here it is copied to a staging file,
+    its chapters are checked and updated, it is probed and
+    health-checked, and only then placed. A failing health check
+    holds it in Review exactly like a failed build, and the
+    original only moves to Processed once the placed file is
+    verified in Plex.
+    """
+    job = load_job(job_id)
+    if job is None:
+        return
+    s = SETTINGS
+    meta = job.get("metadata") or {}
+    files = job.get("files") or []
+
+    def _log(stage, level, msg, **kw):
+        return flog.log_event(job_id, stage, level, msg, **kw)
+
+    def _cancelled() -> bool:
+        return _is_cancel_requested(job_id)
+
+    try:
+        if _cancelled():
+            _mark_cancelled(job_id, "Cancel requested before placing started.")
+            return
+        if len(files) != 1:
+            # Not the single file this path is for — build instead.
+            _log("build", "WARN",
+                 "Direct-place job has no single file — falling back "
+                 "to a normal build.",
+                 outcome="warning")
+            _run_build(job_id)
+            return
+        src = files[0].get("path") or ""
+        if not os.path.isfile(src):
+            raise build_mod.BuildError(
+                f"Source file missing at place time: {src}")
+        duration = float(files[0].get("duration") or 0)
+        if duration <= 0:
+            duration = build_mod.probe(src)["duration"]
+        dest = plex_output.plex_output_path(s["output_dir"], meta)
+        job = _update_job(job_id, output_path=dest)
+        _log("plex-output", "INFO", f"Destination (Plex structure): {dest}")
+
+        # Chapters first: the book's real list when it fits the
+        # file, else the file's own chapters, untouched.
+        _set_progress(job_id, 90, "health")
+        embedded = files[0].get("embedded_chapters")
+        if embedded is None:
+            embedded = build_mod.probe_chapters(src)
+        update = single_mod.chapter_update(
+            meta.get("chapters") or [], embedded, duration)
+        stage_path = os.path.join(s["temp_dir"], f"{job_id}-place.m4b")
+        os.makedirs(s["temp_dir"], exist_ok=True)
+        if update:
+            _log("build", "INFO",
+                 f"Chapters need updating ({len(update)} chapter(s) from "
+                 f"the book's chapter list) — rewriting them, audio untouched.",
+                 outcome="success")
+            result = build_mod.rewrite_chapters(
+                src, update, stage_path, s["temp_dir"],
+                log=lambda stage, level, msg, **kw: _log(stage, level, msg, **kw))
+            placed_duration = result["duration"]
+            placed_size = result["size"]
+        else:
+            _log("build", "INFO",
+                 "Chapters already match the book's list — placing "
+                 "the file untouched.",
+                 outcome="success")
+            shutil.copyfile(src, stage_path)
+            info = build_mod.probe(stage_path)
+            placed_duration = info["duration"]
+            placed_size = info["size"]
+        if _cancelled():
+            try:
+                os.remove(stage_path)
+            except OSError:
+                pass
+            _mark_cancelled(job_id, "Cancelled during placing.")
+            return
+
+        # Cover: a sibling cover travels with the file; a lookup
+        # cover is downloaded; an embedded cover stays in the file.
+        cover_path = None
+        sibling = single_mod.find_sibling_cover(src)
+        if sibling:
+            cover_path = sibling
+        elif meta.get("cover_url"):
+            try:
+                resp = requests.get(meta["cover_url"], timeout=30)
+                resp.raise_for_status()
+                cover_path = os.path.join(s["temp_dir"], f"{job_id}-cover.jpg")
+                with open(cover_path, "wb") as fh:
+                    fh.write(resp.content)
+                _log("build", "INFO",
+                     f"Cover art downloaded ({len(resp.content)} bytes) from {meta['cover_url']}",
+                     outcome="success")
+            except Exception as exc:  # noqa: BLE001
+                _log("build", "WARN",
+                     f"Cover download failed ({meta['cover_url']}): {exc} — "
+                     f"placing without a separate cover.jpg.",
+                     outcome="warning")
+                cover_path = None
+
+        # HEALTH CHECK on the staged file — the same bar as a build.
+        probed = [{**files[0], "duration": placed_duration}]
+        report = health_mod.run_health_check(stage_path, probed, meta)
+        report_path = health_mod.save_health_report(JOBS_DIR, job_id, report)
+        _log("health",
+             "INFO" if report["verdict"] in ("pass", "limited") else "WARN",
+             f"Health check: {report['verdict'].upper()} — expected "
+             f"{report['expected_total']}, got {report['actual_total']} "
+             f"({len(report['chapters'])} chapter(s)). "
+             + "; ".join(report["diagnoses"]),
+             outcome="success" if report["verdict"] in ("pass", "limited")
+             else "warning",
+             extra={"verdict": report["verdict"], "report": report_path})
+        job = _update_job(job_id, health={
+            "verdict": report["verdict"], "limited": report["limited"],
+            "expected_total": report["expected_total"],
+            "actual_total": report["actual_total"],
+            "missing": report["missing"],
+            "diagnoses": report["diagnoses"]})
+        if job is None:
+            return
+
+        held = report["verdict"] in ("warn", "fail")
+        review_path = None
+        review_cover = None
+        if held:
+            review_base = _review_dir()
+            rel = os.path.relpath(dest, s["output_dir"])
+            review_path = os.path.join(review_base, rel)
+            os.makedirs(os.path.dirname(review_path), exist_ok=True)
+            os.replace(stage_path, review_path)
+            if cover_path and os.path.exists(cover_path):
+                review_cover = os.path.join(
+                    os.path.dirname(review_path), "cover.jpg")
+                try:
+                    shutil.copyfile(cover_path, review_cover)
+                except OSError as exc:
+                    _log("health", "WARN",
+                         f"Could not copy cover art to the Review folder: {exc}",
+                         outcome="warning")
+                    review_cover = None
+            _log("health", "WARN",
+                 f"Health check {report['verdict'].upper()} — file HELD "
+                 f"in Review, NOT placed in Plex: {review_path}. Open "
+                 f"the Health check tab to approve it or reject it.",
+                 outcome="warning")
+        else:
+            _set_progress(job_id, 95, "placing")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(stage_path, dest)
+            if cover_path and os.path.exists(cover_path):
+                try:
+                    shutil.copyfile(cover_path, plex_output.cover_path_for(dest))
+                    _log("plex-output", "INFO",
+                         f"Cover written to {plex_output.cover_path_for(dest)}",
+                         outcome="success")
+                except OSError as exc:
+                    _log("plex-output", "WARN",
+                         f"Could not write cover.jpg alongside output: {exc}",
+                         outcome="warning")
+
+        if held:
+            for f in probed:
+                f["outcome"] = "original kept in source — held in Review"
+            _log("health", "INFO",
+                 "Originals stay in the source folder while the file is "
+                 f"held in Review: {job.get('folder', '')} — nothing "
+                 f"moved to Processed.",
+                 outcome="success")
+            job = _update_job(job_id, files=probed,
+                              status="needs_health_review",
+                              stage="needs_health_review",
+                              progress_pct=100,
+                              review_path=review_path,
+                              review_cover_path=review_cover,
+                              held_at=datetime.now(timezone.utc).isoformat())
+            _progress_cache.pop(job_id, None)
+            _refresh_queue_positions()
+            return
+        move_warning, _moved, _failed = _move_originals_to_processed(
+            job_id, probed, meta, job.get("folder", ""), _log)
+        job = _update_job(job_id, files=probed, status="done", stage="done",
+                          progress_pct=100,
+                          output_duration=placed_duration,
+                          output_size=placed_size,
+                          originals_warning=move_warning or "",
+                          warning=move_warning or "",
+                          finished_at=datetime.now(timezone.utc).isoformat())
+        _progress_cache.pop(job_id, None)
+        if move_warning:
+            _log("plex-output", "WARN",
+                 f"Job DONE with a warning: {move_warning}",
+                 outcome="warning")
+        _log("plex-output", "INFO",
+             f"Job DONE (placed as-is): {dest} ({placed_size / 1e6:.1f} MB, "
+             f"{placed_duration:.1f}s). Health check "
+             f"{report['verdict'].upper()}. Rescan the Plex audiobook "
+             f"library to see it.",
+             outcome="success")
+        _refresh_queue_positions()
+    except build_mod.CancelledBuild as exc:
+        _mark_cancelled(job_id, str(exc) or "Cancelled by user.")
+    except Exception as exc:  # noqa: BLE001 — every failure lands in the log + UI
+        if _cancelled():
+            stage_path = locals().get("stage_path")
+            if stage_path:
+                try:
+                    if os.path.exists(stage_path):
+                        os.remove(stage_path)
+                except OSError:
+                    pass
+            _mark_cancelled(job_id, "Cancelled by user.")
+            return
+        reason = str(exc) or repr(exc)
+        job = load_job(job_id) or job
+        job["status"] = "failed"
+        job["stage"] = "failed"
+        job["error"] = reason
+        job["failed_at"] = datetime.now(timezone.utc).isoformat()
+        if "files" in locals():
+            job["files"] = probed if "probed" in locals() else files
+        save_job(job)
+        _progress_cache.pop(job_id, None)
+        _log("build", "ERROR", f"Job FAILED: {reason}", outcome="FAIL")
+        _refresh_queue_positions()
+
+
 def _run_build(job_id: str):
     job = load_job(job_id)
     if job is None:
@@ -2782,6 +3096,22 @@ def _run_build(job_id: str):
         # Plex: the health check runs on it, and only a passing file
         # is placed. A held file goes to Review instead.
         stage_path = os.path.join(s["temp_dir"], f"{job_id}-output.m4b")
+        # Single file: the finished .m4b gets the book's REAL chapter
+        # list (metadata first, else the file's own embedded
+        # chapters) — not one "Chapter 1" for the whole book.
+        build_chapters = None
+        if len(probed) == 1:
+            embedded = probed[0].get("embedded_chapters")
+            if embedded is None:
+                embedded = build_mod.probe_chapters(probed[0]["path"])
+            build_chapters = single_mod.choose_build_chapters(
+                meta.get("chapters") or [], embedded,
+                float(probed[0]["duration"]))
+            if build_chapters:
+                _log("build", "INFO",
+                     f"Using {len(build_chapters)} real chapter(s) for the "
+                     f"single-file build instead of one per file.",
+                     outcome="success")
         result = build_mod.build_m4b(
             probed, meta_for_build, stage_path, s["temp_dir"],
             bitrate=s.get("bitrate", "96k"),
@@ -2791,7 +3121,8 @@ def _run_build(job_id: str):
                 queue_mod.progress_for_stage("converting", frac),
                 "converting"),
             cancel_check=_cancelled,
-            register_proc=lambda proc: _register_proc(job_id, proc))
+            register_proc=lambda proc: _register_proc(job_id, proc),
+            chapters=build_chapters)
         if _cancelled():
             # Cancel landed after the encode finished: the file is
             # complete, but the user said no — delete it, no output.

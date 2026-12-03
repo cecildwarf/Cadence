@@ -352,7 +352,7 @@
     const { data } = await api("/api/queue", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ items }) });
     if (!data || !data.ok) { $("bulk-msg").textContent = "✕ Could not queue: " + ((data && data.error) || "unknown error"); return; }
     const lines = (data.results || []).map((r) =>
-      "• " + (r.title || r.item) + " — " + (r.route === "auto_queue" ? "queued ✓" : r.route === "review" ? "needs order review" : "skipped: " + (r.error || r.route)));
+      "• " + (r.title || r.item) + " — " + (r.route === "auto_queue" ? "queued ✓" : r.route === "direct" ? "will be placed as-is ✓" : r.route === "review" ? "needs review" : "skipped: " + (r.error || r.route)));
     $("bulk-msg").textContent = "Queued " + data.queued + " · " + data.needs_review + " need order review.\n" + lines.join("\n");
     document.querySelectorAll("#browse-list .pick").forEach((cb) => { cb.checked = false; });
     $("select-all").checked = false;
@@ -369,6 +369,9 @@
     currentJob = data.job;
     if (data.route === "auto_queue") {
       alert("✓ Queued automatically.");
+      showTab("queue");
+    } else if (data.route === "direct") {
+      alert("✓ Complete .m4b — will be placed in Plex as-is.");
       showTab("queue");
     } else {
       showTab("job");
@@ -407,9 +410,12 @@
     } else hb.classList.add("hidden");
     $("cancel-job-btn").classList.toggle("hidden", !["queued", "building", "created"].includes(j.status));
     $("build-btn").textContent = j.status === "created" ? "🔨 Build .m4b (joins the queue)" : "🔨 Build .m4b (joins the queue)";
-    const warns = j.warnings || [];
+    const vissues = j.validation_issues || [];
+    const warns = (j.warnings || []).filter((w) => !vissues.includes(w));
     $("sort-warnings").innerHTML = warns.length
       ? '<div class="banner warn"><strong>Auto-sort warnings:</strong><ul>' + warns.map((w) => "<li>" + esc(w) + "</li>").join("") + "</ul></div>" : "";
+    $("validation-issues").innerHTML = vissues.length
+      ? '<div class="banner warn"><strong>Needs attention before queueing:</strong><ul>' + vissues.map((w) => "<li>" + esc(w) + "</li>").join("") + "</ul></div>" : "";
     const m = j.metadata || {};
     $("f-title").value = m.title || ""; $("f-author").value = m.author || "";
     $("f-narrator").value = m.narrator || ""; $("f-series").value = m.series || "";
@@ -757,7 +763,7 @@
       const title = (j.metadata && j.metadata.title) || j.folder;
       li.innerHTML = "<span class='filename'>" + esc(title) + "</span> "
         + "<span class='badge created'>NEEDS REVIEW</span>"
-        + "<div class='meta-line'>" + (j.files || []).length + " file(s) — check the order, then confirm.</div>"
+        + "<div class='meta-line'>" + (j.files || []).length + " file(s) — " + ((j.validation_issues && j.validation_issues.length) ? esc(j.validation_issues.join(" ")) : "check the order, then confirm.") + "</div>"
         + "<div class='row'><button class='secondary' data-open='1'>📖 Review &amp; confirm</button>"
         + "<button class='danger' data-clear='1'>✕ Clear</button></div>";
       li.querySelector("[data-open]").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); });

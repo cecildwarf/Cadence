@@ -13,9 +13,14 @@ What it compares:
   * Output total duration vs the summed input durations (within 2%
     — the build already enforces this; here it is reported as part
     of the health report, not a separate silent gate).
-  * Per chapter/part (one input file = one chapter): actual duration,
-    start timestamp in the finished file, and — when metadata has
-    chapter times/titles — the expected duration and title.
+  * Per chapter/part: actual duration, start timestamp in the
+    finished file, and — when metadata has chapter times/titles —
+    the expected duration and title. One input file = one chapter,
+    EXCEPT for a single-file book, where the whole book lives
+    inside one file: then the output file's own embedded chapters
+    are the parts (comparing the input file count against the
+    book's chapter list would claim every chapter but one is
+    "missing" when the whole book is right there).
   * File count vs expected chapter/part count (when metadata has it).
   * Integrity: every input probes cleanly, no zero-byte files,
     no corrupt files; the output probes cleanly.
@@ -282,10 +287,27 @@ def run_health_check(output_path: str, files: list[dict],
                "Summed input duration is zero — the inputs carry no "
                "usable audio length to compare against.")
 
+    # --- 3b. What counts as a chapter/part --------------------------------
+    # Multi-file: one input file = one chapter, as today. Single
+    # file: the whole book lives inside ONE file, so the output's
+    # own embedded chapters are the parts — comparing the input
+    # file count against the book's chapter list would claim every
+    # chapter but one is "missing" when the whole book is right
+    # there. When the output has no chapters at all, the single
+    # file itself is the one part (as before).
+    parts = files
+    if len(files) == 1:
+        out_chapters = build_mod.probe_chapters(output_path)
+        if out_chapters:
+            parts = [{"name": c["title"], "duration": c["length_sec"],
+                      "chapter_title": c["title"],
+                      "guessed_position": i + 1}
+                     for i, c in enumerate(out_chapters)]
+
     # --- 4. Per-chapter table --------------------------------------------
     chapters: list[dict] = []
     start = 0.0
-    for i, f in enumerate(files):
+    for i, f in enumerate(parts):
         dur = float(f.get("duration") or 0)
         title = (f.get("chapter_title")
                  or os.path.splitext(f.get("name") or f"Part {i + 1}")[0])
@@ -328,8 +350,8 @@ def run_health_check(output_path: str, files: list[dict],
         start += dur
     # Expected chapters with no matching file at all.
     missing_chapters: list[dict] = []
-    if len(expected_chs) > len(files):
-        for j in range(len(files), len(expected_chs)):
+    if len(expected_chs) > len(parts):
+        for j in range(len(parts), len(expected_chs)):
             exp = expected_chs[j]
             missing_chapters.append({
                 "number": j + 1,
@@ -355,29 +377,29 @@ def run_health_check(output_path: str, files: list[dict],
     for row in missing_chapters:
         problems.append(
             f"Expected {len(expected_chs)} chapters, found "
-            f"{len(files)} file(s) — chapter/part {row['number']} "
+            f"{len(parts)} part(s) — chapter/part {row['number']} "
             f"('{row['title']}') appears missing. It should be "
             f"{fmt_mmss(row['expected_sec'])} long and start at "
             f"{row['start_timestamp']} in the output.")
 
-    # --- 5. File count vs expected chapters ------------------------------
+    # --- 5. Part count vs expected chapters ------------------------------
     if expected_chs:
-        if len(files) < len(expected_chs):
+        if len(parts) < len(expected_chs):
             _check("chapter_count", False,
                    f"Expected {len(expected_chs)} chapters, found "
-                   f"{len(files)} file(s) — "
-                   f"{len(expected_chs) - len(files)} chapter(s) missing.",
+                   f"{len(parts)} part(s) — "
+                   f"{len(expected_chs) - len(parts)} chapter(s) missing.",
                    level="fail")
-        elif len(files) > len(expected_chs):
+        elif len(parts) > len(expected_chs):
             _check("chapter_count", False,
-                   f"Found {len(files)} file(s) but metadata lists only "
+                   f"Found {len(parts)} part(s) but metadata lists only "
                    f"{len(expected_chs)} chapters — "
-                   f"{len(files) - len(expected_chs)} extra file(s). "
+                   f"{len(parts) - len(expected_chs)} extra part(s). "
                    f"Check nothing was duplicated.",
                    level="warn")
         else:
             _check("chapter_count", True,
-                   f"File count matches metadata: {len(files)} chapters.")
+                   f"Part count matches metadata: {len(parts)} chapters.")
     else:
         _check("chapter_count", True,
                "No chapter list in metadata — count checked against "
@@ -385,7 +407,7 @@ def run_health_check(output_path: str, files: list[dict],
                level="warn")
 
     # --- 6. Numbering gaps / duplicates -----------------------------------
-    positions = [f.get("guessed_position") for f in files
+    positions = [f.get("guessed_position") for f in parts
                  if isinstance(f.get("guessed_position"), int)]
     if positions:
         seen: set[int] = set()
@@ -394,7 +416,7 @@ def run_health_check(output_path: str, files: list[dict],
             if p in seen:
                 dups.add(p)
             seen.add(p)
-        expected_set = set(range(1, len(files) + 1))
+        expected_set = set(range(1, len(parts) + 1))
         gaps = sorted(expected_set - seen)
         if dups:
             _check("numbering", False,
@@ -412,7 +434,7 @@ def run_health_check(output_path: str, files: list[dict],
         else:
             _check("numbering", True,
                    "Part numbering is contiguous 1–"
-                   f"{len(files)} with no duplicates.")
+                   f"{len(parts)} with no duplicates.")
     else:
         _check("numbering", True,
                "No track/part numbers to check — order came from "
@@ -525,7 +547,7 @@ def run_health_check(output_path: str, files: list[dict],
         else:
             diagnoses.append(
                 f"All checks passed: {fmt_hms(output_duration)} total, "
-                f"{len(files)} chapter(s), nothing missing.")
+                f"{len(chapters)} chapter(s), nothing missing.")
 
     limited = expected_total is None and not expected_chs
     if problems:

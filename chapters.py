@@ -41,8 +41,10 @@ def numbered_title(index: int, total: int) -> str:
     return f"Chapter {index}"
 
 
-def _usable_chapters(chapters: list[dict]) -> list[dict]:
-    """Chapters with a title and a usable start/length, in order."""
+def usable_chapters(chapters: list[dict]) -> list[dict]:
+    """Chapters with a title and a usable start/length, in order.
+    The shared 'is this chapter list real?' test — used by the
+    rename planner and by the build/direct-place chapter choice."""
     usable = []
     for ch in chapters or []:
         if not isinstance(ch, dict):
@@ -73,7 +75,7 @@ def plan_rename(files: list[dict], chapters: list[dict],
     warnings: list[str] = []
     planned: list[dict] = []
 
-    usable = _usable_chapters(chapters) if mode == "metadata" else []
+    usable = usable_chapters(chapters) if mode == "metadata" else []
     if mode == "metadata" and not usable:
         raise ValueError(
             "No chapter list in the metadata for this book "
