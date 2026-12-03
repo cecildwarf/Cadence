@@ -18,6 +18,7 @@
   let pickerTarget = null;
   let pickerPath = "/";
   let mountedRoot = ""; // container-side media parent (e.g. /disks) — the picker is rooted here
+  let appTz = "UTC"; // configured timezone (from /api/health) — card dates render in it
   let setupDismissed = false;
 
   async function api(path, opts) {
@@ -95,6 +96,7 @@
     const { data } = await api("/api/health");
     if (!data) return;
     if (data.mounted_root) mountedRoot = data.mounted_root;
+    if (data.settings && data.settings.timezone) appTz = data.settings.timezone;
     $("inbox-path").textContent = (data.settings && data.settings.inbox_dir) || "(not set yet — finish setup)";
     const errs = data.startup_errors || [];
     const setup = data.setup_required;
@@ -379,6 +381,34 @@
     }
   }
   function fmtDur(s) { s = Math.round(s || 0); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
+
+  /* Short card date: "Dec 3, 3:02 PM" in the configured timezone.
+     The stored ISO timestamp (with microseconds + offset) never
+     shows on a card — it stays in the job record / log. */
+  function fmtDate(iso) {
+    if (!iso) return "";
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: appTz }).format(d);
+    } catch (e) { return String(iso); }
+  }
+  /* One short meta line for a job card: date + file count only.
+     The full output path is NOT printed here — it lives on the
+     job detail (Current book tab) and in the log. */
+  function cardMeta(j) { return fmtDate(j.created) + " · " + (j.files || []).length + " file(s)"; }
+  /* Short pause banner — the load numbers already live in the
+     "Server:" line at the top of the Queue tab, so the card just
+     says it is paused and that it resumes on its own. The full
+     reason stays in the job log. */
+  function pauseBanner() { return "<div class='banner warn'><strong>⏸ Paused — server busy.</strong> Resumes automatically.</div>"; }
+  /* Short wait banner — same idea: no repeated load numbers. The
+     schedule reason (not shown anywhere else) is kept. */
+  function waitBanner(j) {
+    const r = String(j.wait_reason || "").replace(/^Waiting — /, "");
+    if (/server busy/i.test(r)) return "<div class='banner warn'><strong>⏳ Waiting — server busy.</strong></div>";
+    return "<div class='banner warn'><strong>⏳ Waiting —</strong> " + esc(r) + "</div>";
+  }
 
   function renderJob() {
     if (!currentJob) { $("job-empty").classList.remove("hidden"); $("job-body").classList.add("hidden"); return; }
@@ -735,11 +765,10 @@
       li.innerHTML = "<span class='filename'>#" + (j.queue_position || "?") + " — " + esc(title) + "</span> "
         + "<span class='badge " + esc(j.status) + "'>" + esc(j.status.toUpperCase()) + "</span>"
         + progressBar(j.progress_pct, stageText(j))
-        + "<div class='meta-line'>" + esc(j.created || "") + " · " + (j.files || []).length + " file(s)"
-        + (j.output_path ? " · " + esc(j.output_path) : "") + "</div>"
+        + "<div class='meta-line'>" + esc(cardMeta(j)) + "</div>"
         + (j.status === "failed" && j.error ? "<div class='banner error'><strong>⛔ FAILED:</strong> " + esc(j.error) + "</div>" : "")
-        + (j.paused ? "<div class='banner warn'><strong>⏸ Paused — server busy:</strong> " + esc(j.paused_reason || "waiting for the server to quiet down") + ". Resumes automatically.</div>" : "")
-        + (j.status === "queued" && j.wait_reason ? "<div class='banner warn'><strong>⏳ Waiting:</strong> " + esc(j.wait_reason) + "</div>" : "")
+        + (j.paused ? pauseBanner() : "")
+        + (j.status === "queued" && j.wait_reason ? waitBanner(j) : "")
         + (j.originals_warning ? "<div class='banner warn'><strong>⚠ Done with a warning:</strong> " + esc(j.originals_warning) + "</div>" : "")
         + "<div class='row'><button class='secondary' data-edit='1'>✏️ Edit</button>"
         + "<button class='danger' data-cancel='1'>" + (j.status === "building" ? "✕ Cancel" : "✕ Clear") + "</button></div>";
@@ -832,6 +861,7 @@
       : "";
     list.innerHTML = "";
     if (!reviewData.length) list.innerHTML = "<li class='jobrow'>Nothing waiting for a health check.</li>";
+    reviewData.forEach((j) => {
       const h = j.health_report || j.health || {};
       const title = (j.metadata && j.metadata.title) || j.folder;
       const verdict = (h.verdict || "unknown").toUpperCase();
@@ -1041,11 +1071,10 @@
       li.innerHTML = "<span class='filename'>" + esc(title) + "</span> "
         + "<span class='badge " + esc(j.status) + "'>" + esc(j.status.toUpperCase()) + "</span>"
         + (["queued", "building", "done", "failed", "cancelled"].includes(j.status) ? progressBar(j.progress_pct, stageText(j)) : "")
-        + "<div class='meta-line'>" + esc(j.created || "") + " · " + (j.files || []).length + " file(s)"
-        + (j.output_path ? " · " + esc(j.output_path) : "") + "</div>"
+        + "<div class='meta-line'>" + esc(cardMeta(j)) + "</div>"
         + (j.status === "failed" && j.error ? "<div class='banner error'><strong>⛔ FAILED:</strong> " + esc(j.error) + "</div>" : "")
-        + (j.paused ? "<div class='banner warn'><strong>⏸ Paused — server busy:</strong> " + esc(j.paused_reason || "waiting for the server to quiet down") + ". Resumes automatically.</div>" : "")
-        + (j.status === "queued" && j.wait_reason ? "<div class='banner warn'><strong>⏳ Waiting:</strong> " + esc(j.wait_reason) + "</div>" : "")
+        + (j.paused ? pauseBanner() : "")
+        + (j.status === "queued" && j.wait_reason ? waitBanner(j) : "")
         + (j.originals_warning ? "<div class='banner warn'><strong>⚠ Done with a warning:</strong> " + esc(j.originals_warning) + "</div>" : "")
         + (j.status === "cancelled" && j.cancelled_reason ? "<div class='meta-line'>✕ Cancelled: " + esc(j.cancelled_reason) + "</div>" : "")
         + (j.status === "needs_health_review" && j.health ? "<div class='banner warn'><strong>🔍 Held for health review:</strong> expected "
@@ -1151,6 +1180,7 @@
     $("s-temp").value = data.temp_dir || ""; $("s-bitrate").value = data.bitrate || "96k";
     $("s-audnexus").value = data.audnexus_url || ""; $("s-keep").value = data.keep_originals || "processed";
     $("s-tz").value = data.timezone || "UTC";
+    appTz = data.timezone || "UTC";
     $("s-backoff").checked = data.backoff_enabled !== false;
     const numOr = (v, dflt) => (v === null || v === undefined || v === "" ? dflt : v);
     $("s-load-threshold").value = numOr(data.load_threshold_pct, 70);
