@@ -439,7 +439,7 @@
         + (j.health.diagnoses || []).map((d) => "<li>" + esc(d) + "</li>").join("") + "</ul></div>";
     } else hb.classList.add("hidden");
     $("cancel-job-btn").classList.toggle("hidden", !["queued", "building", "created"].includes(j.status));
-    $("build-btn").textContent = "🔨 Build .m4b";
+    $("build-btn").textContent = "🔨 Build .m4b (joins the queue)";
     const vissues = j.validation_issues || [];
     const warns = (j.warnings || []).filter((w) => !vissues.includes(w));
     $("sort-warnings").innerHTML = warns.length

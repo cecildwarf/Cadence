@@ -156,11 +156,15 @@
       <ul class="clean" id="file-list"></ul>
       <!-- Sticky action bar: Build / Cancel / Refresh stay reachable
            while scrolling a 200-row file list, instead of sitting
-           below it. Same buttons (same IDs/handlers), moved here. -->
+           below it. Same buttons (same IDs/handlers), moved here.
+           Two rows so the full labels fit at 390px: Build takes the
+           whole top row, Cancel and Refresh share the row below. -->
       <div class="sticky-actions">
-        <button id="build-btn">🔨 Build .m4b</button>
-        <button id="cancel-job-btn" class="danger hidden">✕ Cancel</button>
-        <button id="refresh-job-btn" class="secondary">↻ Refresh</button>
+        <button id="build-btn">🔨 Build .m4b (joins the queue)</button>
+        <div class="sticky-actions-row">
+          <button id="cancel-job-btn" class="danger hidden">✕ Cancel this job</button>
+          <button id="refresh-job-btn" class="secondary">↻ Refresh status</button>
+        </div>
       </div>
     </div>
   </section>

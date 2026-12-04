@@ -102,14 +102,39 @@ def test_no_duplicate_in_flow_job_buttons():
     # The old in-flow row below the file list must be gone — one set
     # of actions only, so Build can never double-submit.
     html = _read("templates/index.html")
-    assert "joins the queue" not in html
-    assert "Refresh status" not in html  # bar label is the short "Refresh"
+    for bid in ("build-btn", "cancel-job-btn", "refresh-job-btn"):
+        assert html.count(f'id="{bid}"') == 1, f"{bid} must exist exactly once"
+
+
+def test_full_labels_in_sticky_bar():
+    # Cecil (2026-12-03): the short labels looked cramped and the
+    # Build label clipped. The full labels stay — the layout fits
+    # them, not the other way round.
+    html = _read("templates/index.html")
+    assert "Build .m4b (joins the queue)" in html
+    assert "Cancel this job" in html
+    assert "Refresh status" in html
+
+
+def test_sticky_bar_two_row_layout():
+    # Build is a direct child of the bar (its own full-width row);
+    # Cancel and Refresh share a row div below it.
+    html = _read("templates/index.html")
+    body_start = html.index('id="job-body"')
+    sticky_start = html.index("sticky-actions", body_start)
+    job_section_end = html.index("</section>", body_start)
+    bar = html[sticky_start:job_section_end]
+    row = bar.index('class="sticky-actions-row"')
+    assert bar.index('id="build-btn"') < row
+    assert bar.index('id="cancel-job-btn"') > row
+    assert bar.index('id="refresh-job-btn"') > row
 
 
 def test_build_label_fits_the_bar():
+    # JS must set the same full label when a job loads, or it would
+    # overwrite the HTML label with the short one.
     js = _read("static/app.js")
-    assert '$("build-btn").textContent = "🔨 Build .m4b";' in js
-    assert "joins the queue" not in js
+    assert '$("build-btn").textContent = "🔨 Build .m4b (joins the queue)";' in js
 
 
 def test_handlers_still_attach_to_the_same_ids():
@@ -136,9 +161,55 @@ def test_sticky_bar_css():
     assert "bottom: 0" in rule
     assert "safe-area-inset-bottom" in rule
     assert "z-index" in rule
-    # Scroll room equal to the bar height, so the final rows can be
-    # scrolled fully clear of the stuck bar.
-    assert re.search(r"#job-body, #tab-cleanup \{[^}]*padding-bottom: \d+px", css)
+    assert "flex-direction: column" in rule
+    # Separation is a soft shadow, never a hard border.
+    assert "box-shadow" in rule
+    assert "border" not in rule
+    # Buttons are solid targets, not cramped.
+    assert re.search(r"\.sticky-actions button \{[^}]*min-height: 48px", css)
+    # Cancel + Refresh share a 50/50 row; when Cancel hides, Refresh
+    # stretches to fill the row instead of leaving a gap.
+    assert re.search(r"\.sticky-actions-row > button \{[^}]*flex: 1 1 0", css)
+    # Scroll room equal to the (now taller, two-row) bar height, so the
+    # final rows can be scrolled fully clear of the stuck bar.
+    assert re.search(r"#job-body \{[^}]*padding-bottom: 168px", css)
+    assert re.search(r"#tab-cleanup \{[^}]*padding-bottom: 112px", css)
+
+
+def test_tab_containers_have_no_border_but_file_cards_keep_theirs():
+    # Cecil (2026-12-03): the border around the whole tab made the
+    # page feel boxy and confined. The file/item card outlines stay.
+    css = _read("static/style.css")
+    m = re.search(r"section\.card \{(.*?)\}", css, re.S)
+    assert m, "section.card rule missing"
+    assert "border: 0" in m.group(1)
+    m2 = re.search(r"li\.entry, li\.filerow, li\.jobrow \{(.*?)\}", css, re.S)
+    assert m2, "file-row rule missing"
+    assert "border: 1px solid" in m2.group(1)
+
+
+def _label_width_px(label: str, font_px: int = 15) -> float:
+    # Rough estimate: ~0.49em per ordinary glyph, one full em for the
+    # icon/symbol at the front. Conservative on purpose — the
+    # screenshot is the real proof; this just stops a regression to
+    # a one-row bar that clips the labels.
+    w = 0.0
+    for ch in label:
+        w += font_px if (ord(ch) > 0x2500 or ch in "🔨✕↻") else font_px * 0.49
+    return w
+
+
+def test_full_labels_fit_at_390px():
+    # 390px viewport: main padding 12px/side, bar padding 12px/side.
+    # The section's 16px/side padding does NOT shrink the bar — the
+    # bar's -16px side margins cancel it exactly, so the bar spans
+    # the full main width. 8px row gap, 8px button padding/side.
+    inner = 390 - 2 * 12 - 2 * 12  # 342px inside the bar
+    half_content = (inner - 8) / 2 - 2 * 8  # 151px per half-row button
+    full_content = inner - 2 * 8  # 326px for the full-width button
+    assert _label_width_px("🔨 Build .m4b (joins the queue)") < full_content
+    assert _label_width_px("✕ Cancel this job") < half_content
+    assert _label_width_px("↻ Refresh status") < half_content
 
 
 def test_app_js_parses():
