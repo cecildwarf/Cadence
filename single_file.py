@@ -29,9 +29,11 @@ Routes (see validate_single_file):
     failure, or the lookup runtime disagrees with the file: to
     Current book, where the gaps can be fixed before it queues.
 
-Chapters: the book's real list wins when it fits the file, else
-the file's own embedded chapters are kept — never flattened to
-one "Chapter 1" (see choose_build_chapters / chapter_update).
+Chapters: the file's own embedded chapters always win — they are
+never replaced. Only when a file has no embedded chapters at all
+is the book's real list fetched and added automatically, when it
+fits the file — never flattened to one "Chapter 1" (see
+choose_build_chapters / chapter_update).
 """
 from __future__ import annotations
 
@@ -279,17 +281,19 @@ def validate_single_file(path: str, audnexus_url: str = "") -> dict:
 def choose_build_chapters(meta_chapters, embedded_chapters,
                           file_duration: float) -> list[dict] | None:
     """The chapter list a single-file build should write: the
-    book's real list when it fits the file, else the file's own
-    embedded chapters, else None (caller falls back to the
+    file's own embedded chapters whenever it has any — they are
+    never replaced by the metadata list. Only when the file has
+    no embedded chapters at all is the book's real list tried,
+    when it fits the file; else None (caller falls back to the
     per-file 'Chapter 1')."""
+    if embedded_chapters:
+        return embedded_chapters
     usable = chapters_mod.usable_chapters(meta_chapters)
     if usable:
         total = sum(c["length"] for c in usable)
         if total > 0 and abs(total - file_duration) / max(file_duration, 1) <= 0.10:
             return [{"title": c["title"], "start_sec": c["start"],
                      "length_sec": c["length"]} for c in usable]
-    if embedded_chapters:
-        return embedded_chapters
     return None
 
 

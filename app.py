@@ -1789,6 +1789,77 @@ def plex_test_api():
 # API — browse (setup guard: no paths, no browsing)
 # ---------------------------------------------------------------------------
 
+# Regenerable OS junk: does not count as contents. A folder holding
+# only these counts as empty, and they go with it when it is removed.
+TIDY_JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _tidy_empty_folders(target: str) -> list[str]:
+    """Delete truly-empty direct subfolders of ``target``.
+
+    'Empty' means literally nothing inside — a folder holding any
+    file (audio or not) or any subfolder is never touched. The
+    only exception is the regenerable OS junk in TIDY_JUNK_NAMES,
+    which does not count as contents. Direct children only: no
+    recursion, never the browsed folder itself, never the
+    inbox/output/Processed/Review roots, never a folder a live job
+    references, never symlinks or hidden folders. Returns the
+    removed folder names.
+    """
+    removed: list[str] = []
+    protected = set()
+    for key in ("inbox_dir", "output_dir", "temp_dir"):
+        val = (SETTINGS.get(key) or "").strip()
+        if val:
+            protected.add(os.path.realpath(val))
+    for helper in (_processed_dir, _review_dir):
+        try:
+            val = helper()
+        except Exception:
+            val = ""
+        if val:
+            protected.add(os.path.realpath(val))
+    root = mounted_root()
+    if root:
+        protected.add(os.path.realpath(root))
+    live_folders = set()
+    for job in list_jobs():
+        if job.get("status") in ACTIVE_JOB_STATUSES and job.get("folder"):
+            live_folders.add(os.path.normpath(job["folder"]))
+            live_folders.add(os.path.realpath(job["folder"]))
+    try:
+        names = sorted(os.listdir(target))
+    except OSError:
+        return removed
+    for name in names:
+        if name.startswith("."):
+            continue
+        full = os.path.join(target, name)
+        if os.path.islink(full) or not os.path.isdir(full):
+            continue
+        if os.path.realpath(full) in protected:
+            continue
+        if (os.path.normpath(full) in live_folders
+                or os.path.realpath(full) in live_folders):
+            continue
+        try:
+            entries = os.listdir(full)
+        except OSError:
+            continue
+        if [e for e in entries if e not in TIDY_JUNK_NAMES]:
+            continue
+        try:
+            for entry in entries:
+                os.remove(os.path.join(full, entry))
+            os.rmdir(full)
+        except OSError as exc:
+            flog.log_warn(None, "browse", f"Tidy skipped {name}: {exc}")
+            continue
+        removed.append(name)
+        flog.log_info(None, "browse", f"Tidy removed empty folder: {name}")
+    return removed
+
+
 @app.route("/api/browse")
 def browse():
     if setup_status()["setup_required"]:
@@ -1809,6 +1880,12 @@ def browse():
     parent = os.path.dirname(target.rstrip("/")) or "/"
     if root and not _is_inside(root, parent):
         parent = root
+    # Refresh tidy-up (tidy=1, only from the Browse Refresh button):
+    # remove truly-empty direct subfolders first, so the listing
+    # below already reflects the tidied state. Plain navigation
+    # (no tidy param) never deletes anything.
+    removed = _tidy_empty_folders(target) \
+        if request.args.get("tidy", "") == "1" else []
     entries = []
     direct_audio = 0
     for name in sorted(os.listdir(target)):
@@ -1824,7 +1901,8 @@ def browse():
                             "rel": full, "size": os.path.getsize(full)})
     return jsonify({"ok": True, "path": target, "inbox": SETTINGS["inbox_dir"],
                     "root": root or "/", "parent": parent,
-                    "audio_files": direct_audio, "entries": entries})
+                    "audio_files": direct_audio, "entries": entries,
+                    "tidy": {"removed": removed, "count": len(removed)}})
 
 
 # ---------------------------------------------------------------------------
@@ -2438,6 +2516,206 @@ def review_api():
                     "review_dir": _review_dir()})
 
 
+# API — temp folder check (stuck staging files)
+# ---------------------------------------------------------------------------
+# The temp folder holds staging files while a build runs; a failed
+# build, a cancelled job, or a crashed move can leave a finished
+# .m4b sitting there instead of in Plex — and nothing watched for
+# it (Magic Tree House sat in temp unnoticed since 2026-12-02).
+# This check lists those strays so they can be placed or deleted.
+
+TEMP_STAGING_SUFFIXES = ("-output.m4b", "-place.m4b")
+TEMP_LEFTOVER_NAMES = ("ffmetadata.txt", "concat.txt", "output.m4b",
+                       "rewrite-ffmetadata.txt")
+
+
+def _fmt_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def _temp_dir() -> str:
+    return (SETTINGS.get("temp_dir") or "").strip()
+
+
+def _temp_check() -> dict:
+    """Stuck audiobooks + leftover clutter currently in the temp folder.
+
+    Stuck = a finished .m4b staging file whose job is not active
+    (failed, cancelled, done, or no job record at all). Files from
+    active jobs are never listed. Shared intermediates are only
+    listed when no build is running — mid-build they are live.
+    """
+    temp_dir = _temp_dir()
+    stuck, leftovers = [], []
+    if not temp_dir or not os.path.isdir(temp_dir):
+        return {"temp_dir": temp_dir, "stuck": stuck, "leftovers": leftovers}
+    jobs = {j.get("id"): j for j in list_jobs()}
+    any_building = any(j.get("status") == "building"
+                       for j in jobs.values())
+    now = time.time()
+    for name in sorted(os.listdir(temp_dir)):
+        path = os.path.join(temp_dir, name)
+        if not os.path.isfile(path):
+            continue
+        mtime = os.path.getmtime(path)
+        size = os.path.getsize(path)
+        age_sec = now - mtime
+        job_id = None
+        for suffix in TEMP_STAGING_SUFFIXES:
+            if name.endswith(suffix):
+                job_id = name[: -len(suffix)]
+                break
+        if job_id is not None:
+            job = jobs.get(job_id)
+            if job is not None and job.get("status") in ACTIVE_JOB_STATUSES:
+                continue
+            dest = (job or {}).get("output_path") or ""
+            stuck.append({
+                "filename": name, "size": size,
+                "age_sec": age_sec, "age": _fmt_age(age_sec),
+                "job_id": job_id,
+                "job_title": ((job or {}).get("metadata") or {}).get("title")
+                            or (job or {}).get("folder") or "",
+                "job_status": (job or {}).get("status") or "unknown",
+                "can_place": bool(job) and bool(dest),
+                "destination": dest,
+            })
+            continue
+        # Leftover clutter: shared intermediates (live while a build
+        # runs) and orphaned per-job covers.
+        if name in TEMP_LEFTOVER_NAMES:
+            if any_building:
+                continue
+        elif name.endswith("-cover.jpg"):
+            owner = jobs.get(name[: -len("-cover.jpg")])
+            if owner is not None and \
+                    owner.get("status") in ACTIVE_JOB_STATUSES:
+                continue
+        else:
+            continue
+        leftovers.append({"filename": name, "size": size,
+                          "age_sec": age_sec, "age": _fmt_age(age_sec)})
+    stuck.sort(key=lambda item: item["age_sec"], reverse=True)
+    leftovers.sort(key=lambda item: item["age_sec"], reverse=True)
+    return {"temp_dir": temp_dir, "stuck": stuck, "leftovers": leftovers}
+
+
+@app.route("/api/temp-check")
+def temp_check_api():
+    """Stuck audiobooks + leftover clutter in the temp folder."""
+    return jsonify({"ok": True, **_temp_check()})
+
+
+def _resolve_temp_file(filename):
+    """(path, error_response): a posted temp filename resolved to a
+    path inside the temp folder, or a short refusal when the name
+    is bad or the file is not there."""
+    temp_dir = _temp_dir()
+    if not filename or filename != os.path.basename(filename):
+        return None, (jsonify({"ok": False, "error": "Bad filename."}), 400)
+    path = os.path.join(temp_dir, filename)
+    if not _is_inside(temp_dir, path) or not os.path.isfile(path):
+        return None, (jsonify({"ok": False,
+                               "error": "File not in temp folder."}), 404)
+    return path, None
+
+
+@app.route("/api/temp-check/place", methods=["POST"])
+def temp_check_place_api():
+    """Place a stuck staging file into its job's Plex destination
+    (cross-device-safe move). Refuses when the destination already
+    exists rather than overwriting it. The job is marked done —
+    the book is in Plex now — but the originals are left where
+    they are; Cleanup handles those."""
+    data = request.get_json(force=True, silent=True) or {}
+    filename = (data.get("filename") or "").strip()
+    path, err = _resolve_temp_file(filename)
+    if err is not None:
+        return err
+    check = _temp_check()
+    item = next((s for s in check["stuck"] if s["filename"] == filename),
+                None)
+    if item is None:
+        return jsonify({"ok": False,
+                        "error": "File is not stuck — its job is "
+                                 "still active."}), 409
+    if not item["can_place"]:
+        return jsonify({"ok": False,
+                        "error": "No job or destination — cannot "
+                                 "place."}), 409
+    dest = item["destination"]
+    if not _is_inside(SETTINGS.get("output_dir", ""), dest):
+        return jsonify({"ok": False,
+                        "error": "Refusing to place outside the "
+                                 "Plex folder."}), 400
+    if os.path.exists(dest):
+        return jsonify({"ok": False,
+                        "error": f"Already in Plex: {dest}"}), 409
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        build_mod.move_file(path, dest)
+    except OSError as exc:
+        flog.log_error(item["job_id"], "temp-check",
+                       f"Place FAILED moving {path} to {dest}: {exc}",
+                       outcome="FAIL")
+        return jsonify({"ok": False,
+                        "error": f"Could not move the file into "
+                                 f"Plex: {exc}"}), 500
+    job = load_job(item["job_id"])
+    if job is not None:
+        job["status"] = "done"
+        job["stage"] = "done"
+        job["progress_pct"] = 100
+        job["finished_at"] = datetime.now(timezone.utc).isoformat()
+        job["placed_from_temp"] = True
+        save_job(job)
+    flog.log_info(item["job_id"], "temp-check",
+                  f"PLACED stuck temp file in Plex: {path} -> {dest}",
+                  outcome="success")
+    return jsonify({"ok": True, "destination": dest})
+
+
+@app.route("/api/temp-check/delete", methods=["POST"])
+def temp_check_delete_api():
+    """Delete a stuck file or leftover from the temp folder
+    (confirmed in the UI first). The job record is left alone —
+    only the stray file goes."""
+    data = request.get_json(force=True, silent=True) or {}
+    filename = (data.get("filename") or "").strip()
+    path, err = _resolve_temp_file(filename)
+    if err is not None:
+        return err
+    check = _temp_check()
+    known = any(s["filename"] == filename for s in check["stuck"]) or \
+        any(s["filename"] == filename for s in check["leftovers"])
+    if not known:
+        return jsonify({"ok": False,
+                        "error": "File is not listed — its job is "
+                                 "still active."}), 409
+    size = os.path.getsize(path)
+    try:
+        os.remove(path)
+    except OSError as exc:
+        return jsonify({"ok": False,
+                        "error": f"Could not delete the file: {exc}"}), 500
+    job_id = None
+    for suffix in TEMP_STAGING_SUFFIXES:
+        if filename.endswith(suffix):
+            job_id = filename[: -len(suffix)]
+            break
+    flog.log_info(job_id, "temp-check",
+                  f"DELETED stuck temp file: {path} "
+                  f"({size / 1e6:.1f} MB freed).", outcome="success")
+    return jsonify({"ok": True, "size": size})
+
+
 @app.route("/api/jobs/<job_id>/health")
 def job_health_api(job_id):
     job = load_job(job_id)
@@ -2802,8 +3080,9 @@ def _place_direct(job_id: str):
         job = _update_job(job_id, output_path=dest)
         _log("plex-output", "INFO", f"Destination (Plex structure): {dest}")
 
-        # Chapters first: the book's real list when it fits the
-        # file, else the file's own chapters, untouched.
+        # Chapters first: the file's own embedded chapters are
+        # never replaced — the book's list is only used when the
+        # file has none (see single_file.chapter_update).
         _set_progress(job_id, 90, "health")
         embedded = files[0].get("embedded_chapters")
         if embedded is None:
@@ -3103,9 +3382,10 @@ def _run_build(job_id: str):
         # Plex: the health check runs on it, and only a passing file
         # is placed. A held file goes to Review instead.
         stage_path = os.path.join(s["temp_dir"], f"{job_id}-output.m4b")
-        # Single file: the finished .m4b gets the book's REAL chapter
-        # list (metadata first, else the file's own embedded
-        # chapters) — not one "Chapter 1" for the whole book.
+        # Single file: the finished .m4b keeps the file's own
+        # embedded chapters whenever it has any; only a file with
+        # none gets the book's chapter list from metadata — not one
+        # "Chapter 1" for the whole book.
         build_chapters = None
         if len(probed) == 1:
             embedded = probed[0].get("embedded_chapters")

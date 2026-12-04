@@ -216,11 +216,16 @@ def test_choose_build_chapters():
                 {"title": "One", "start": 2000, "length": 2000,
                  "start_sec": 2.0, "length_sec": 2.0}]
     embedded = [{"title": "Chapter 1", "start_sec": 0, "length_sec": 4.0}]
+    # Embedded chapters always win, even when the metadata list fits.
     got = single_mod.choose_build_chapters(meta_chs, embedded, 4.0)
-    assert [c["title"] for c in got] == ["Prologue", "One"]
-    # Meta list does not fit the file -> keep the file's own.
+    assert got == embedded
     got = single_mod.choose_build_chapters(meta_chs, embedded, 40.0)
     assert got == embedded
+    # No embedded chapters -> the metadata list is used when it fits.
+    got = single_mod.choose_build_chapters(meta_chs, [], 4.0)
+    assert [c["title"] for c in got] == ["Prologue", "One"]
+    # Metadata list does not fit the file and there is nothing else.
+    assert single_mod.choose_build_chapters(meta_chs, [], 40.0) is None
     assert single_mod.choose_build_chapters([], [], 4.0) is None
 
 
@@ -232,9 +237,13 @@ def test_chapter_update():
     embedded = [{"title": "Prologue", "start_sec": 0, "length_sec": 2.0},
                 {"title": "One", "start_sec": 2.0, "length_sec": 2.0}]
     assert single_mod.chapter_update(meta_chs, embedded, 4.0) is None
+    # Embedded chapters are never replaced, even by a fitting list.
     other = [{"title": "Chapter 1", "start_sec": 0, "length_sec": 4.0}]
-    got = single_mod.chapter_update(meta_chs, other, 4.0)
+    assert single_mod.chapter_update(meta_chs, other, 4.0) is None
+    # No embedded chapters -> the metadata list is written.
+    got = single_mod.chapter_update(meta_chs, [], 4.0)
     assert [c["title"] for c in got] == ["Prologue", "One"]
+    assert single_mod.chapter_update([], [], 4.0) is None
 
 
 # --- validation routes ---------------------------------------------------------

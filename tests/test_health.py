@@ -29,10 +29,12 @@ import health as health_mod
 
 
 def _tone(path: str, seconds: int = 2) -> None:
+    # Some fixtures generate hours of audio; on a slow VM one
+    # two-hour encode can take minutes, so the guard is generous.
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                     "-i", f"sine=frequency=440:duration={seconds}",
                     "-c:a", "libmp3lame", "-b:a", "128k", path],
-                   check=True, timeout=120)
+                   check=True, timeout=600)
 
 
 def _tone_m4b(path: str, seconds: int = 2) -> None:

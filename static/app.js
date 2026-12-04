@@ -271,9 +271,21 @@
      walks to the media root, Change folder jumps anywhere under
      it, and Process this folder turns the folder you are IN —
      loose audio files, no subfolder needed — into one book. */
-  async function loadBrowse() {
-    const { data } = await api("/api/browse?path=" + encodeURIComponent(browsePath));
+  async function loadBrowse(tidy) {
+    const { data } = await api("/api/browse?path=" + encodeURIComponent(browsePath) + (tidy ? "&tidy=1" : ""));
     const list = $("browse-list");
+    const tidyMsg = $("browse-tidy");
+    if (data && data.tidy) {
+      // Quiet by design: the line only ever says something when
+      // folders were actually removed. Zero removed = nothing at
+      // all, just the normal refresh.
+      const n = data.tidy.count || 0;
+      tidyMsg.textContent = (tidy && n > 0)
+        ? "Tidied up: removed " + n + " empty folder" + (n === 1 ? "" : "s")
+        : "";
+    } else if (tidyMsg) {
+      tidyMsg.textContent = "";
+    }
     $("select-all").checked = false;
     if (!data || !data.ok) {
       list.innerHTML = "<li class='entry'>Could not list folder: " + esc((data && data.error) || "unknown error")
@@ -328,7 +340,7 @@
   $("browse-process").addEventListener("click", () => {
     if (browsePath) startJob(browsePath);
   });
-  $("browse-refresh").addEventListener("click", loadBrowse);
+  $("browse-refresh").addEventListener("click", () => loadBrowse(true));
   $("select-all").addEventListener("change", (e) => {
     document.querySelectorAll("#browse-list .pick").forEach((cb) => { cb.checked = e.target.checked; });
   });
@@ -825,6 +837,7 @@
       + "</tbody></table></div>";
   }
   async function loadReview() {
+    loadTempCheck();
     const { data } = await api("/api/review");
     const list = $("review-list");
     if (!data || !data.ok) {
@@ -865,6 +878,62 @@
         if (rdata && rdata.ok) { $("review-msg").textContent = "✓ Re-run: " + (rdata.health.verdict || "?").toUpperCase() + " — still held."; loadReview(); loadHealth(); }
         else $("review-msg").textContent = "✕ Re-run failed: " + ((rdata && rdata.error) || "unknown error");
       });
+      list.appendChild(li);
+    });
+  }
+  function fmtAge(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    if (sec < 60) return sec + "s";
+    if (sec < 3600) return Math.floor(sec / 60) + "m";
+    if (sec < 86400) return Math.floor(sec / 3600) + "h";
+    return Math.floor(sec / 86400) + "d";
+  }
+  async function tempDelete(filename) {
+    if (!confirm("Delete " + filename + " from the temp folder? This cannot be undone.")) return;
+    const { data: rdata } = await api("/api/temp-check/delete", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ filename }) });
+    $("temp-check-msg").textContent = (rdata && rdata.ok) ? "✓ Deleted." : "✕ Delete failed: " + ((rdata && rdata.error) || "unknown error");
+    loadTempCheck();
+  }
+  async function loadTempCheck() {
+    const { data } = await api("/api/temp-check");
+    const list = $("temp-check-list");
+    if (!data || !data.ok) {
+      $("temp-check-msg").textContent = "✕ Could not check temp folder: " + ((data && data.error) || "unknown error");
+      list.innerHTML = "";
+      return;
+    }
+    const stuck = data.stuck || [], leftovers = data.leftovers || [];
+    $("temp-check-msg").textContent = stuck.length
+      ? stuck.length + " audiobook(s) stuck in temp · " + (data.temp_dir || "")
+      : "";
+    list.innerHTML = "";
+    if (!stuck.length && !leftovers.length) list.innerHTML = "<li class='jobrow'>Temp folder is clear.</li>";
+    stuck.forEach((item) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      li.innerHTML = "<span class='filename'>" + esc(item.filename) + "</span>"
+        + "<div class='meta-line'>" + esc(fmtBytes(item.size)) + " · stuck " + esc(item.age || fmtAge(item.age_sec))
+        + " · job " + esc(item.job_id) + " (" + esc(item.job_status) + ")</div>"
+        + (item.job_title ? "<div class='meta-line'>" + esc(item.job_title) + "</div>" : "")
+        + (item.destination ? "<div class='meta-line'>Would go to: " + esc(item.destination) + "</div>" : "")
+        + "<div class='row'>"
+        + (item.can_place ? "<button data-place='1'>✓ Place in Plex</button>" : "")
+        + "<button class='danger' data-delete='1'>🗑 Delete</button></div>";
+      if (item.can_place) li.querySelector("[data-place]").addEventListener("click", async () => {
+        const { data: rdata } = await api("/api/temp-check/place", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ filename: item.filename }) });
+        $("temp-check-msg").textContent = (rdata && rdata.ok) ? "✓ Placed in Plex." : "✕ Place failed: " + ((rdata && rdata.error) || "unknown error");
+        loadTempCheck(); loadJobs();
+      });
+      li.querySelector("[data-delete]").addEventListener("click", () => tempDelete(item.filename));
+      list.appendChild(li);
+    });
+    leftovers.forEach((item) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      li.innerHTML = "<span class='filename'>" + esc(item.filename) + "</span>"
+        + "<div class='meta-line'>" + esc(fmtBytes(item.size)) + " · leftover file · " + esc(item.age || fmtAge(item.age_sec)) + "</div>"
+        + "<div class='row'><button class='danger' data-delete='1'>🗑 Delete</button></div>";
+      li.querySelector("[data-delete]").addEventListener("click", () => tempDelete(item.filename));
       list.appendChild(li);
     });
   }

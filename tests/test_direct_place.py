@@ -151,13 +151,41 @@ def test_single_m4b_direct_route_and_place(client, monkeypatch):
     assert not book.exists()
 
 
-def test_direct_place_rewrites_wrong_chapters(client, monkeypatch):
+def test_direct_place_keeps_embedded_chapters(client, monkeypatch):
     api, tmp = client
     cover = tmp / "cover.jpg"
     _cover_jpg(str(cover))
     book = tmp / "inbox" / "book.m4b"
     _complete_m4b(str(book), [{"title": "Chapter 1", "duration": 4.0}],
                   str(cover))
+    monkeypatch.setattr(meta_mod, "search_best",
+                        lambda *a, **k: _lookup_record())
+    resp = api.post("/api/jobs", json={"file": "book.m4b"})
+    assert resp.get_json()["route"] == "direct"
+    job_id = resp.get_json()["job"]["id"]
+    app_mod._place_direct(job_id)
+    # Embedded chapters are never replaced by the metadata list —
+    # but the count disagrees with the book's list, so the health
+    # check holds the file in Review for approval instead of
+    # placing it, with its own chapters intact.
+    job = app_mod.load_job(job_id)
+    assert job["status"] == "needs_health_review"
+    assert job["review_path"]
+    assert os.path.exists(job["review_path"])
+    assert [c["title"] for c in build_mod.probe_chapters(
+        str(job["review_path"]))] == ["Chapter 1"]
+    dest = tmp / "out" / "Ann Author" / "The Tagged Book" / "The Tagged Book (2020).m4b"
+    assert not dest.exists()
+    assert book.exists()  # original stays in source while held
+
+
+def test_direct_place_writes_metadata_chapters_when_none_embedded(
+        client, monkeypatch):
+    api, tmp = client
+    cover = tmp / "cover.jpg"
+    _cover_jpg(str(cover))
+    book = tmp / "inbox" / "book.m4b"
+    _complete_m4b(str(book), [], str(cover))
     monkeypatch.setattr(meta_mod, "search_best",
                         lambda *a, **k: _lookup_record())
     resp = api.post("/api/jobs", json={"file": "book.m4b"})
