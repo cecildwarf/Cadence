@@ -558,7 +558,8 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
 
 
 def scan_output_dir(output_dir: str, lookup_fn=None,
-                    categories: list[str] | None = None) -> dict:
+                    categories: list[str] | None = None,
+                    progress_fn=None) -> dict:
     """Walk the completed folder for .m4b files and propose fixes.
 
     Returns {"scanned", "proposals" (books with changes, sorted
@@ -566,7 +567,9 @@ def scan_output_dir(output_dir: str, lookup_fn=None,
     with reasons), "books" (every readable book's series/author
     record, for the author-split flag and the per-series list)}.
     Read-only — no file is touched. Dot-files (AppleDouble "._"
-    clutter) are ignored, not scanned.
+    clutter) are ignored, not scanned. progress_fn(done, total,
+    stage), when given, is called after each book is scanned
+    (stage "scanning") so a caller can show live progress.
     """
     found: list[str] = []
     for root, dirs, files in os.walk(output_dir):
@@ -584,7 +587,7 @@ def scan_output_dir(output_dir: str, lookup_fn=None,
     proposals: list[dict] = []
     skipped: list[dict] = []
     books: list[dict] = []
-    for path in found:
+    for i, path in enumerate(found):
         result = scan_book(path, output_dir, lookup_fn,
                            folder_m4b_count=counts[os.path.dirname(path)],
                            categories=categories)
@@ -606,6 +609,8 @@ def scan_output_dir(output_dir: str, lookup_fn=None,
             })
             if result["changes"]:
                 proposals.append(result)
+        if progress_fn is not None:
+            progress_fn(i + 1, len(found), "scanning")
     proposals.sort(key=lambda p: (p["author"].lower(),
                                   p["title"].lower()))
     scanned = len(found)
@@ -749,7 +754,8 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
 
 
 def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
-             log=None, categories: list[str] | None = None) -> dict:
+             log=None, categories: list[str] | None = None,
+             progress_fn=None) -> dict:
     """One-button scan: walk the completed folder, auto-apply the
     small fixes, and flag the rest as problems for approval.
 
@@ -761,10 +767,14 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     "author_split_note"), "series_list" (every series found,
     with its books in reading order, for building Plex
     collections by hand)}. A small fix that fails mid-apply
-    becomes a problem too (approve = retry).
+    becomes a problem too (approve = retry). progress_fn(done,
+    total, stage), when given, is called as books are scanned
+    (stage "scanning") and as fixes are applied (stage
+    "applying") so a caller can show live progress.
     """
     collected = scan_output_dir(output_dir, lookup_fn,
-                                categories=categories)
+                                categories=categories,
+                                progress_fn=progress_fn)
     applied: list[dict] = []
     problems: list[dict] = []
     for item in collected["skipped"]:
@@ -790,6 +800,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             problems.append({**proposal,
                              "reason": proposal["flag_reason"],
                              "can_approve": True})
+            if progress_fn is not None:
+                progress_fn(collected["scanned"],
+                            collected["scanned"], "applying")
             continue
         result = apply_row(proposal, output_dir, temp_dir, log=log)
         if result.get("ok"):
@@ -798,6 +811,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
         else:
             problems.append({**proposal, "reason": result["reason"],
                              "can_approve": True})
+        if progress_fn is not None:
+            progress_fn(collected["scanned"],
+                        collected["scanned"], "applying")
     # Authors in two forms across the library, grouped by an
     # order-insensitive key on the Album Artist tag AS READ
     # (before the auto-fix). The fix itself already ran above;

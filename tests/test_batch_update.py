@@ -1,18 +1,22 @@
 """Batch update tab tests — one-button scan model.
 
-One POST to /api/batch-update/scan walks the Plex folder and
-applies the small fixes itself (title prefix, folder layout);
-problems are listed with their reason and only apply after an
-explicit Approve. A folder holding several audiobooks and any
-destructive move (overwriting a file that is already there)
-always need approval. Tag fixes are stream-copy retags (no
-re-encode, duration unchanged, chapters kept); folder fixes are
-cross-device-safe moves that never delete folders.
+POST /api/batch-update/scan starts the scan in a background thread
+and returns immediately with status running; the caller polls
+GET /api/batch-update/status until it is done (that is what _scan
+does here — the endpoint no longer returns the results itself).
+One scan applies the small fixes itself (title prefix, folder
+layout); problems are listed with their reason and only apply
+after an explicit Approve. A folder holding several audiobooks
+and any destructive move (overwriting a file that is already
+there) always need approval. Tag fixes are stream-copy retags
+(no re-encode, duration unchanged, chapters kept); folder fixes
+are cross-device-safe moves that never delete folders.
 """
 import hashlib
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -122,12 +126,31 @@ def client(tmp_path, monkeypatch):
     app_mod.SETTINGS.update(saved_settings)
 
 
+def _wait_done(c, timeout=60):
+    """Poll the status endpoint until the scan finishes (the scan
+    runs in a background thread — POST only starts it)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = c.get("/api/batch-update/status")
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data["ok"] is True
+        if data["status"] == "done":
+            return data
+        if data["status"] == "failed":
+            raise AssertionError(
+                f"scan failed: {data.get('error')}")
+        time.sleep(0.2)
+    raise AssertionError("scan did not finish")
+
+
 def _scan(c):
     res = c.post("/api/batch-update/scan")
     assert res.status_code == 200
     data = res.get_json()
     assert data["ok"] is True
-    return data
+    assert data["status"] in ("running", "done")
+    return _wait_done(c)
 
 
 def _scan_json(c, payload):
@@ -135,7 +158,8 @@ def _scan_json(c, payload):
     assert res.status_code == 200
     data = res.get_json()
     assert data["ok"] is True
-    return data
+    assert data["status"] in ("running", "done")
+    return _wait_done(c)
 
 
 def _approve(c, rows):

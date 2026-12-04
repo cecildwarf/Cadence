@@ -140,6 +140,15 @@ app.config["JSON_SORT_KEYS"] = False
 flog.init_logging(DATA_DIR)
 os.makedirs(JOBS_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
+# Prune orphaned per-job logs older than 30 days, once at startup.
+# The global app.log is capped by rotation, but per-job logs were
+# never deleted — not even when the job was cleared. Logs for jobs
+# that still exist are never touched.
+_pruned = flog.prune_job_logs(DATA_DIR)
+if _pruned["deleted_count"]:
+    flog.log_info(None, "startup",
+                  f"Pruned {_pruned['deleted_count']} old orphaned "
+                  f"job log(s).")
 
 
 # ---------------------------------------------------------------------------
@@ -2750,16 +2759,177 @@ def _batch_lookup(title: str, author: str, duration: float):
         return None
 
 
+# ---------------------------------------------------------------------------
+# Batch-update scan state — the scan runs in a background thread and its
+# state (status, progress, full results) is persisted in ./data, so a
+# page refresh restores the button state, the progress and the results
+# instead of losing them. Disk is the source of truth: GET loads the
+# file every time, so even a server restart restores the last scan.
+# _batch_scan_active is process-local — it is True only while a scan
+# thread is alive here, so a state left "running" with the flag False
+# means the server restarted mid-scan and is reported failed, never
+# left spinning forever. The flag also guards the double-scan: a
+# second POST while one runs returns the running status and starts
+# nothing new.
+# ---------------------------------------------------------------------------
+
+_BATCH_SCAN_PROGRESS_SAVE_INTERVAL = 1.0  # seconds; tests may set to 0
+_batch_scan_lock = threading.Lock()
+_batch_scan_active = False
+_batch_scan_thread: threading.Thread | None = None
+_batch_scan_progress_saved_at = 0.0
+
+
+def _batch_scan_path() -> str:
+    return os.path.join(DATA_DIR, "batch_scan.json")
+
+
+def _batch_scan_default_state() -> dict:
+    return {
+        "status": "idle", "stage": None,
+        "started_at": None, "finished_at": None,
+        "progress_scanned": 0, "progress_total": None,
+        "output_dir": "", "plex_configured": False,
+        "scanned": 0, "already_fine": 0,
+        "applied": [], "problems": [], "author_splits": [],
+        "author_split_note": "", "series_list": [], "error": None,
+    }
+
+
+def _load_batch_scan_state() -> dict:
+    """The persisted scan state; missing or corrupt file -> idle."""
+    try:
+        with open(_batch_scan_path(), encoding="utf-8") as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict) or "status" not in state:
+            return _batch_scan_default_state()
+        merged = _batch_scan_default_state()
+        merged.update(state)
+        return merged
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return _batch_scan_default_state()
+
+
+def _save_batch_scan_state(state: dict) -> None:
+    """Atomic persist (temp file + rename) so a concurrent status
+    read never sees a torn file. The rename goes through
+    build.move_file — the codebase rule is no raw os.replace in
+    app.py, and temp and target sit in the same directory, so it
+    is the plain atomic rename."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = _batch_scan_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+    build_mod.move_file(tmp, _batch_scan_path())
+
+
+def _get_batch_scan_state() -> dict:
+    """The current/last scan state; a state left "running" with no
+    scan thread alive in this process means the server restarted
+    mid-scan — report it failed rather than spinning forever."""
+    with _batch_scan_lock:
+        state = _load_batch_scan_state()
+        if state.get("status") == "running" and not _batch_scan_active:
+            state.update({
+                "status": "failed", "stage": None,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "error": "Scan interrupted — it did not finish.",
+            })
+            _save_batch_scan_state(state)
+        return state
+
+
+def _batch_scan_progress(scanned: int, total: int, stage: str) -> None:
+    """Persist scan progress, throttled to ~1 write/sec so a big
+    library does not rewrite the state file per book (a stage
+    change always writes through). A poller just sees a slightly
+    older count between writes — never a wrong one."""
+    global _batch_scan_progress_saved_at
+    now = time.monotonic()
+    with _batch_scan_lock:
+        state = _load_batch_scan_state()
+        if state.get("status") != "running":
+            return
+        stage_changed = state.get("stage") != stage
+        if (not stage_changed
+                and now - _batch_scan_progress_saved_at
+                < _BATCH_SCAN_PROGRESS_SAVE_INTERVAL):
+            return
+        state.update({"progress_scanned": scanned,
+                      "progress_total": total, "stage": stage})
+        _save_batch_scan_state(state)
+        _batch_scan_progress_saved_at = now
+
+
+def _run_batch_scan(output_dir: str, temp_dir: str,
+                    categories: list[str]) -> None:
+    """The scan itself, off the request thread. Always ends by
+    clearing the running flag — a crash mid-scan must not wedge
+    the double-scan guard. The Logs "Scan: …" summary line is
+    written here, exactly as the synchronous endpoint wrote it."""
+    global _batch_scan_active
+    try:
+        result = batch_mod.run_scan(
+            output_dir, temp_dir, lookup_fn=_batch_lookup,
+            log=_batch_log, categories=categories,
+            progress_fn=_batch_scan_progress)
+        plex_configured = bool((SETTINGS.get("plex_url") or "").strip()
+                               and (SETTINGS.get("plex_token") or "")
+                               .strip())
+        with _batch_scan_lock:
+            state = _load_batch_scan_state()
+            state.update({
+                "status": "done", "stage": None,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "progress_scanned": result["scanned"],
+                "progress_total": result["scanned"],
+                "plex_configured": plex_configured,
+                "scanned": result["scanned"],
+                "already_fine": result["already_fine"],
+                "applied": result["applied"],
+                "problems": result["problems"],
+                "author_splits": result["author_splits"],
+                "author_split_note": result["author_split_note"],
+                "series_list": result["series_list"],
+                "error": None,
+            })
+            _save_batch_scan_state(state)
+        flog.log_info(None, "batch-update",
+                      f"Scan: {result['scanned']} book(s), "
+                      f"{len(result['applied'])} fixed, "
+                      f"{result['already_fine']} already fine, "
+                      f"{len(result['problems'])} problem(s).",
+                      outcome="success")
+    except Exception as exc:
+        with _batch_scan_lock:
+            state = _load_batch_scan_state()
+            state.update({
+                "status": "failed", "stage": None,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "error": str(exc),
+            })
+            _save_batch_scan_state(state)
+        flog.log_error(None, "batch-update", f"Scan failed: {exc}")
+    finally:
+        with _batch_scan_lock:
+            _batch_scan_active = False
+
+
 @app.route("/api/batch-update/scan", methods=["POST"])
 def batch_update_scan_api():
-    """One-button scan: walk the Plex folder, auto-apply the small
-    fixes (title prefix, folder corrections, author canonicalisation,
-    Genre categories), and return what was fixed plus the flagged
-    problems for approval. Small fixes need no approval; problems
-    never apply themselves. The scan body may carry "categories"
-    (string or list) — when absent, the saved Settings categories
-    are used. Also returns the per-series list (for building Plex
-    collections by hand) and any author-split flags."""
+    """One-button scan: starts the scan in a background thread and
+    returns immediately with status running — the page polls
+    /api/batch-update/status for progress and results, so a
+    refresh mid-scan loses nothing. If a scan is already running,
+    a second POST does NOT start another: it returns the running
+    status instead. Small fixes apply themselves (title prefix,
+    folder corrections, author canonicalisation, Genre
+    categories); problems never apply themselves. The scan body
+    may carry "categories" (string or list) — when absent, the
+    saved Settings categories are used. Results (applied,
+    problems, author splits, per-series list) are persisted in
+    ./data, so the tab restores them on open."""
+    global _batch_scan_active, _batch_scan_thread
     output_dir = (SETTINGS.get("output_dir") or "").strip()
     if not output_dir or not os.path.isdir(output_dir):
         return jsonify({"ok": False, "error": "Plex folder not set."}), 400
@@ -2769,19 +2939,38 @@ def batch_update_scan_api():
     else:
         categories = batch_mod.parse_categories(
             SETTINGS.get("categories") or "")
-    result = batch_mod.run_scan(output_dir, _temp_dir(),
-                                lookup_fn=_batch_lookup, log=_batch_log,
-                                categories=categories)
-    flog.log_info(None, "batch-update",
-                  f"Scan: {result['scanned']} book(s), "
-                  f"{len(result['applied'])} fixed, "
-                  f"{result['already_fine']} already fine, "
-                  f"{len(result['problems'])} problem(s).",
-                  outcome="success")
     plex_configured = bool((SETTINGS.get("plex_url") or "").strip()
                            and (SETTINGS.get("plex_token") or "").strip())
-    return jsonify({"ok": True, "output_dir": output_dir,
-                    "plex_configured": plex_configured, **result})
+    temp_dir = _temp_dir()
+    with _batch_scan_lock:
+        state = _load_batch_scan_state()
+        if _batch_scan_active and state.get("status") == "running":
+            return jsonify({"ok": True, "already_running": True, **state})
+        # Flag True but state not running: the previous scan just
+        # finished and its thread has not cleared the flag yet —
+        # proceed; the new scan takes over the flag.
+        _batch_scan_active = True
+        state = _batch_scan_default_state()
+        state.update({
+            "status": "running", "stage": "scanning",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "output_dir": output_dir,
+            "plex_configured": plex_configured,
+        })
+        _save_batch_scan_state(state)
+        _batch_scan_thread = threading.Thread(
+            target=_run_batch_scan,
+            args=(output_dir, temp_dir, categories), daemon=True)
+        _batch_scan_thread.start()
+        return jsonify({"ok": True, "already_running": False, **state})
+
+
+@app.route("/api/batch-update/status")
+def batch_update_status_api():
+    """The current/last batch scan state (status, progress, full
+    results) — what the tab polls while a scan runs and loads on
+    open so a refresh restores everything."""
+    return jsonify({"ok": True, **_get_batch_scan_state()})
 
 
 @app.route("/api/batch-update/collections", methods=["POST"])

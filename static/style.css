@@ -43,6 +43,10 @@ button.secondary { background: var(--card2); color: var(--text); border: 1px sol
 button.danger { background: #5a2320; color: #ffb4ae; border: 1px solid #7a2e29; }
 button:disabled { opacity: .5; cursor: default; }
 button.copied { background: var(--ok); }
+/* Inline button spinner (pure CSS): a small ring that spins while
+   background work runs, so a tap always shows it registered. */
+.spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+@keyframes spin { to { transform: rotate(360deg); } }
 input, select, textarea {
   width: 100%; background: var(--card2); color: var(--text);
   border: 1px solid var(--border); padding: 10px 12px; margin: 4px 0 10px;

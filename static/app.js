@@ -85,6 +85,7 @@
     });
     if (name === "queue") loadQueue();
     if (name === "review") loadReview();
+    if (name === "batch") loadBatchStatus();
     if (name === "cleanup") loadCleanup();
     if (name === "jobs") loadJobs();
     if (name === "logs") { loadLogList(); loadRecentErrors(); }
@@ -1001,9 +1002,149 @@
   // Plex is configured, offers to build the collections in Plex
   // itself. The scan is started by tapping Scan, not on tab
   // open — a big library with lookups can take a while.
+  // The scan runs in a background thread on the server and its
+  // state (status, progress, full results) is persisted in ./data,
+  // so a page refresh loses nothing: on tab open the tab loads
+  // the last scan state and renders it, and while a scan runs it
+  // polls /api/batch-update/status every 2s. The Scan button
+  // shows an inline spinner + live count while running; the user
+  // can keep using other tabs meanwhile.
   let batchProblems = [];
   let batchSeriesList = [];
   let batchPlexConfigured = false;
+  let batchPollTimer = null;
+  function batchScanBtnScanning(text) {
+    const btn = $("batch-scan");
+    btn.disabled = true;
+    btn.innerHTML = "<span class='spinner' aria-hidden='true'></span>" + esc(text);
+  }
+  function batchScanBtnIdle() {
+    const btn = $("batch-scan");
+    btn.disabled = false;
+    btn.textContent = "🔍 Scan & fix Plex folder";
+  }
+  function batchProgressText(data) {
+    if (data.stage === "applying") return "Applying fixes…";
+    return "Scanning… " + (data.progress_scanned || 0) + " book(s)";
+  }
+  function stopBatchPolling() {
+    if (batchPollTimer) { clearInterval(batchPollTimer); batchPollTimer = null; }
+  }
+  function startBatchPolling() {
+    stopBatchPolling();
+    batchPollTimer = setInterval(async () => {
+      const { data } = await api("/api/batch-update/status");
+      if (!data || !data.ok) return;
+      if (data.status === "running") {
+        batchScanBtnScanning(batchProgressText(data));
+        $("batch-msg").textContent = batchProgressText(data) + " — you can keep using other tabs.";
+        return;
+      }
+      stopBatchPolling();
+      batchScanBtnIdle();
+      if (data.status === "done") renderBatchResults(data);
+      else $("batch-msg").textContent = "✕ Scan failed: " + (data.error || "unknown error");
+    }, 2000);
+  }
+  async function loadBatchStatus() {
+    // Tab open: restore the last scan (or resume a running one).
+    // A scan that finished while the tab was closed renders its
+    // results here — no re-scan needed.
+    const { data } = await api("/api/batch-update/status");
+    if (!data || !data.ok) return;
+    if (data.status === "running") {
+      batchScanBtnScanning(batchProgressText(data));
+      $("batch-msg").textContent = batchProgressText(data) + " — you can keep using other tabs.";
+      startBatchPolling();
+    } else if (data.status === "done") {
+      batchScanBtnIdle();
+      renderBatchResults(data);
+    } else if (data.status === "failed") {
+      batchScanBtnIdle();
+      $("batch-msg").textContent = "✕ Scan failed: " + (data.error || "unknown error");
+    }
+    // idle (never scanned): leave the empty sections alone.
+  }
+  function renderBatchResults(data) {
+    const msg = $("batch-msg");
+    const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
+    const applied = data.applied || [], problems = data.problems || [];
+    batchProblems = problems;
+    batchSeriesList = data.series_list || [];
+    batchPlexConfigured = !!data.plex_configured;
+    msg.textContent = (data.scanned || 0) + " book(s) scanned · " + applied.length + " fixed · "
+      + (data.already_fine || 0) + " already fine"
+      + (problems.length ? " · " + problems.length + " need approval" : "");
+    appliedList.innerHTML = "";
+    problemsList.innerHTML = "";
+    if (!applied.length) appliedList.innerHTML = "<li class='jobrow'>Nothing fixed this time.</li>";
+    applied.forEach((p) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
+        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
+        + batchChangesHtml(p);
+      appliedList.appendChild(li);
+    });
+    if (!problems.length) problemsList.innerHTML = "<li class='jobrow'>No problems — nothing needs approval.</li>";
+    problems.forEach((p, i) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      let html = "<span class='filename'>" + esc(p.title) + "</span>"
+        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
+        + "<div class='banner warn'><strong>Needs approval:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
+        + batchChangesHtml(p);
+      if (p.can_approve) {
+        html += "<div class='row'><button data-approve='1'>✓ Approve</button>"
+          + "<button class='secondary' data-deny='1'>✕ Don't approve</button></div>";
+      }
+      li.innerHTML = html;
+      if (p.can_approve) {
+        li.querySelector("[data-approve]").addEventListener("click", async (ev) => {
+          const abtn = ev.currentTarget;
+          abtn.disabled = true; abtn.textContent = "Applying…";
+          const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [batchProblems[i]] }) });
+          if (rdata && rdata.ok && (rdata.applied || []).length) {
+            li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
+              + "<div class='meta-line'>Approved and applied.</div>" + batchChangesHtml(p);
+          } else {
+            const reason = ((rdata && rdata.skipped && rdata.skipped[0] && rdata.skipped[0].reason)
+              || (rdata && rdata.error) || "unknown error");
+            abtn.disabled = false; abtn.textContent = "✓ Approve";
+            msg.textContent = "✕ Approve failed: " + reason;
+          }
+        });
+        li.querySelector("[data-deny]").addEventListener("click", () => { li.remove(); });
+      }
+      problemsList.appendChild(li);
+    });
+    renderSplits(data.author_splits || [], data.author_split_note || "");
+    renderSeriesList(batchSeriesList);
+    updateCollectionsButton();
+  }
+  async function scanBatch() {
+    const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
+    appliedList.innerHTML = ""; problemsList.innerHTML = "";
+    $("batch-series-list").innerHTML = "";
+    $("batch-collections-list").innerHTML = "";
+    batchScanBtnScanning("Scanning…");
+    $("batch-msg").textContent = "Scanning the Plex folder…";
+    const { data } = await api("/api/batch-update/scan", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ categories: $("batch-categories").value }) });
+    if (!data || !data.ok) {
+      batchScanBtnIdle();
+      $("batch-msg").textContent = "✕ Scan failed: " + ((data && data.error) || "unknown error");
+      return;
+    }
+    if (data.status === "done") { batchScanBtnIdle(); renderBatchResults(data); return; }
+    if (data.status === "failed") {
+      batchScanBtnIdle();
+      $("batch-msg").textContent = "✕ Scan failed: " + (data.error || "unknown error");
+      return;
+    }
+    // Running (or already running — a second tap while one runs
+    // never starts a second scan): poll until it finishes.
+    startBatchPolling();
+  }
   function updateCollectionsButton() {
     const btn = $("batch-build-collections"), msg = $("batch-collections-msg");
     if (!batchPlexConfigured) {
@@ -1081,72 +1222,6 @@
         + "<div class='meta-line'>Appeared as: " + s.forms.map((f) => esc(f)).join(" · ") + " — fixed to “" + esc(s.canonical) + "”.</div>";
       list.appendChild(li);
     });
-  }
-  async function scanBatch() {
-    const btn = $("batch-scan"), msg = $("batch-msg");
-    const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
-    btn.disabled = true; btn.textContent = "Scanning…";
-    msg.textContent = "Scanning the Plex folder…";
-    appliedList.innerHTML = ""; problemsList.innerHTML = "";
-    $("batch-series-list").innerHTML = "";
-    $("batch-collections-list").innerHTML = "";
-    const { data } = await api("/api/batch-update/scan", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ categories: $("batch-categories").value }) });
-    btn.disabled = false; btn.textContent = "🔍 Scan & fix Plex folder";
-    if (!data || !data.ok) {
-      msg.textContent = "✕ Scan failed: " + ((data && data.error) || "unknown error");
-      return;
-    }
-    const applied = data.applied || [], problems = data.problems || [];
-    batchProblems = problems;
-    batchSeriesList = data.series_list || [];
-    batchPlexConfigured = !!data.plex_configured;
-    msg.textContent = data.scanned + " book(s) scanned · " + applied.length + " fixed · "
-      + data.already_fine + " already fine"
-      + (problems.length ? " · " + problems.length + " need approval" : "");
-    if (!applied.length) appliedList.innerHTML = "<li class='jobrow'>Nothing fixed this time.</li>";
-    applied.forEach((p) => {
-      const li = document.createElement("li");
-      li.className = "jobrow";
-      li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
-        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
-        + batchChangesHtml(p);
-      appliedList.appendChild(li);
-    });
-    if (!problems.length) problemsList.innerHTML = "<li class='jobrow'>No problems — nothing needs approval.</li>";
-    problems.forEach((p, i) => {
-      const li = document.createElement("li");
-      li.className = "jobrow";
-      let html = "<span class='filename'>" + esc(p.title) + "</span>"
-        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
-        + "<div class='banner warn'><strong>Needs approval:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
-        + batchChangesHtml(p);
-      if (p.can_approve) {
-        html += "<div class='row'><button data-approve='1'>✓ Approve</button>"
-          + "<button class='secondary' data-deny='1'>✕ Don't approve</button></div>";
-      }
-      li.innerHTML = html;
-      if (p.can_approve) {
-        li.querySelector("[data-approve]").addEventListener("click", async (ev) => {
-          const abtn = ev.currentTarget;
-          abtn.disabled = true; abtn.textContent = "Applying…";
-          const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [batchProblems[i]] }) });
-          if (rdata && rdata.ok && (rdata.applied || []).length) {
-            li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
-              + "<div class='meta-line'>Approved and applied.</div>" + batchChangesHtml(p);
-          } else {
-            const reason = ((rdata && rdata.skipped && rdata.skipped[0] && rdata.skipped[0].reason)
-              || (rdata && rdata.error) || "unknown error");
-            abtn.disabled = false; abtn.textContent = "✓ Approve";
-            msg.textContent = "✕ Approve failed: " + reason;
-          }
-        });
-        li.querySelector("[data-deny]").addEventListener("click", () => { li.remove(); });
-      }
-      problemsList.appendChild(li);
-    });
-    renderSplits(data.author_splits || [], data.author_split_note || "");
-    renderSeriesList(batchSeriesList);
-    updateCollectionsButton();
   }
   async function buildCollections() {
     const btn = $("batch-build-collections"), msg = $("batch-collections-msg");

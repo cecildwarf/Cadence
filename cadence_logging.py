@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from zoneinfo import ZoneInfo
@@ -238,6 +239,78 @@ def read_job_log(data_dir: str, job_id: str, max_lines: int = 500) -> list[dict]
     except FileNotFoundError:
         pass
     return events[-max_lines:]
+
+
+def prune_job_logs(data_dir: str, max_age_days: int = 30) -> dict:
+    """Delete orphaned per-job log files older than max_age_days.
+
+    The global log (app.log) is capped by rotation, but per-job
+    logs (data/logs/<job>.log + <job>.jsonl) were never deleted —
+    not even when the job was cleared from the queue. This prunes
+    them, conservatively:
+
+    A file is deleted ONLY when both hold:
+      (a) orphaned — no job record data/jobs/<job>.json exists for
+          that id anymore, so the log is unreachable from the UI;
+      (b) old — the file's own mtime is older than max_age_days.
+    Logs belonging to a job that still has a record are NEVER
+    deleted, however old. Each file is judged on its own mtime,
+    so a pair is normally deleted together (both files age
+    together), but a recently-touched half is left alone.
+
+    Only files shaped like a job log are examined: names ending
+    .log or .jsonl whose stem is the sanitised job id (alnum,
+    dash, underscore, as log_event() writes it). The global log
+    (app.log), its rotations (app.log.1, …), and anything else in
+    data/logs/ are never touched. A missing logs dir or jobs dir
+    is a no-op, not an error, and a failed delete is skipped
+    (counted as kept). Never raises.
+
+    Returns {"deleted": [filenames], "deleted_count": n,
+             "kept": m} — "kept" counts candidate job-log files
+    examined but retained (job still exists, too recent, or the
+    delete failed); non-candidate files are not counted.
+    """
+    summary: dict = {"deleted": [], "deleted_count": 0, "kept": 0}
+    logs_dir = os.path.join(data_dir, LOG_DIR_NAME)
+    jobs_dir = os.path.join(data_dir, "jobs")
+    if not os.path.isdir(logs_dir) or not os.path.isdir(jobs_dir):
+        return summary
+    try:
+        names = os.listdir(logs_dir)
+    except OSError:
+        return summary
+    cutoff = time.time() - max_age_days * 86400
+    for name in sorted(names):
+        stem, suffix = os.path.splitext(name)
+        if suffix not in (".log", ".jsonl"):
+            continue
+        if stem == "app":
+            continue
+        if not stem or any(c not in
+                           "abcdefghijklmnopqrstuvwxyz"
+                           "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                           "0123456789-_"
+                           for c in stem):
+            continue
+        # Orphaned? The job record is data/jobs/<id>.json; a
+        # <id>-health.json alone does not keep the log alive —
+        # with the record gone the log is unreachable from the UI.
+        if os.path.exists(os.path.join(jobs_dir, f"{stem}.json")):
+            summary["kept"] += 1
+            continue
+        path = os.path.join(logs_dir, name)
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                summary["kept"] += 1
+                continue
+            os.unlink(path)
+        except OSError:
+            summary["kept"] += 1
+            continue
+        summary["deleted"].append(name)
+    summary["deleted_count"] = len(summary["deleted"])
+    return summary
 
 
 def short_error(message: str) -> str:
