@@ -28,8 +28,10 @@ ffmetadata file is the standard m4b-tool-style approach.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -44,6 +46,43 @@ class BuildError(Exception):
 class CancelledBuild(Exception):
     """The user cancelled the job mid-build. Not a failure — the
     job is marked Cancelled, partial output is deleted."""
+
+
+def move_file(src: str, dest: str) -> None:
+    """Move a file, working across filesystems.
+
+    os.replace is fast and atomic on one filesystem, but it raises
+    Errno 18 (EXDEV, "Invalid cross-device link") when src and dest
+    sit on different mounts — the normal case here: the temp output
+    lives on the app's data disk while the Plex library (and the
+    Review folder) live on another disk. A finished build failed
+    at the last step on exactly this (Fyre, 2026-12-03).
+
+    On EXDEV, fall back to copy + verify + delete: shutil.copy2
+    (preserves metadata), then check the copy's size matches the
+    source, and only then unlink the source. A failed or short
+    copy never deletes the source, and a short copy is removed
+    from the destination so no partial file is left behind.
+    Any other OSError (permissions, missing file, ...) is
+    re-raised unchanged.
+    """
+    try:
+        os.replace(src, dest)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    shutil.copy2(src, dest)
+    if os.path.getsize(dest) != os.path.getsize(src):
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise OSError(
+            errno.EIO,
+            f"Cross-device copy of {src} to {dest} is incomplete "
+            f"(size mismatch) — source kept")
+    os.remove(src)
 
 
 def probe(path: str) -> dict:
@@ -446,7 +485,7 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
             f"for inspection, NOT placed in the Plex library."
         )
 
-    os.replace(tmp_out, output_path)
+    move_file(tmp_out, output_path)
     size = os.path.getsize(output_path)
     _log("build", "INFO",
          f"Build complete: {output_path} ({size / 1e6:.1f} MB, {out_dur:.1f}s)",

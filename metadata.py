@@ -32,9 +32,16 @@ Fallback search: ``GET /books/search?q=<title> <author>`` and
 take the first match (verified live 2026-12-02: ``q=Fyre Angie
 Sage`` returns exactly the Fyre record). If both fail, the
 caller proceeds with manual fields — the lookup is never allowed
-to block a build. Every request, response status and fallback is
-logged by the caller (see app.py) so a failed lookup is visible,
-not silent.
+to block a build. Diagnostic logging: every request goes through
+``_audnexus_get``, which logs the exact request (method, full URL
+with the query string as sent, params dict, headers) before
+sending, and on a non-200 logs the status code, content-type and
+response body, or on a transport failure the exception type and
+message. The public functions take an optional ``log`` callable
+(``log(level, message)``); app.py passes the job log so the
+request and the error sit right before the caller's "lookup
+failed" line. No secret is sent to audnexus (no key, no auth
+header), so none can leak into those lines.
 
 The chapters endpoint (``/chapters/<ASIN>``) is NOT used: on a
 self-hosted audnexus it needs registered Audible device
@@ -157,17 +164,89 @@ def _chapter_seconds(ch: dict) -> tuple[float, float]:
     return start, length
 
 
-def _fetch_chapters(asin: str, api_url: str) -> list:
+def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
+    """One audnexus GET with diagnostic logging.
+
+    Logs the exact request before sending — method, the full URL
+    with the query string as requests will send it (params rendered
+    in, e.g. ``GET .../books/search?q=Flyte``), the params dict and
+    the headers — so a failed call can be replayed like-for-like
+    and compared with a working one. The headers logged are the
+    ones actually sent: requests adds User-Agent / Accept-Encoding
+    / Connection on top of the headers passed here, and the
+    User-Agent is exactly the kind of difference that decides
+    whether a server answers or 500s (a browser fetch of the same
+    URL worked while Cadence's identical query 500d, 2026-12-03).
+    On a non-200 response logs the status code, content-type and
+    the response body (first 2000 chars — the 500's body is the
+    evidence that matters); on a transport failure logs the
+    exception type and message. Returns the response unchanged;
+    the caller decides what the status means. ``log`` is a
+    ``log(level, message)`` callable or None (callers without a
+    job log, and tests, pass None). No secret is ever sent to
+    audnexus — no key, no auth header — so none can leak into
+    these lines.
+    """
+    headers = {"Accept": "application/json"}
+    # Prepare through a Session so the logged headers are the ones
+    # actually sent — requests.get() builds an identical
+    # PreparedRequest internally (same session defaults), so this
+    # is what goes over the wire, User-Agent included.
+    prepared = requests.Session().prepare_request(
+        requests.Request("GET", url, params=params, headers=headers))
+    if log is not None:
+        log("INFO",
+            f"audnexus request: GET {prepared.url} "
+            f"params={params or {}} headers={dict(prepared.headers)}")
+    try:
+        resp = requests.get(url, params=params, timeout=TIMEOUT,
+                            headers=headers)
+    except requests.RequestException as exc:
+        if log is not None:
+            log(error_level,
+                f"audnexus request failed: {type(exc).__name__}: {exc} "
+                f"(GET {prepared.url})")
+        raise
+    if resp.status_code != 200:
+        if log is not None:
+            body = (getattr(resp, "text", "") or "")[:2000]
+            ctype = (getattr(resp, "headers", None) or {}).get(
+                "Content-Type", "")
+            log(error_level,
+                f"audnexus error response: HTTP {resp.status_code} "
+                f"content-type={ctype} body={body}")
+    return resp
+
+
+def _parse_json(log, resp, url, *, level="ERROR"):
+    """resp.json() with the body logged when it is not JSON — a
+    200 with a garbage body is otherwise invisible."""
+    try:
+        return resp.json()
+    except ValueError as exc:
+        if log is not None:
+            body = (getattr(resp, "text", "") or "")[:2000]
+            log(level,
+                f"audnexus bad JSON response: {type(exc).__name__}: {exc} "
+                f"(HTTP {resp.status_code} GET {url}) body={body}")
+        raise
+
+
+def _fetch_chapters(asin: str, api_url: str, log=None) -> list:
     """Chapters live on ``GET /books/<ASIN>/chapters``, not in the
     book record. Best-effort: any failure (404, timeout, bad JSON)
-    just means no chapter list — never an error for the caller."""
+    just means no chapter list — never an error for the caller.
+    The request and its outcome are logged at INFO level (not
+    ERROR) so a missing chapter list stays visible without
+    looking like a failure."""
     try:
-        resp = requests.get(f"{api_url.rstrip('/')}/books/{asin}/chapters",
-                            timeout=TIMEOUT,
-                            headers={"Accept": "application/json"})
+        resp = _audnexus_get(
+            log, f"{api_url.rstrip('/')}/books/{asin}/chapters",
+            error_level="INFO")
         if resp.status_code != 200:
             return []
-        data = resp.json()
+        data = _parse_json(log, resp, f"/books/{asin}/chapters",
+                           level="INFO")
         chapters = data.get("chapters") if isinstance(data, dict) else None
         return chapters if isinstance(chapters, list) else []
     except Exception:
@@ -246,49 +325,54 @@ def normalise(book: dict) -> dict:
     }
 
 
-def fetch_by_asin(asin: str, api_url: str = DEFAULT_API_URL) -> dict:
+def fetch_by_asin(asin: str, api_url: str = DEFAULT_API_URL,
+                  log=None) -> dict:
     """Fetch one book by ASIN. Raises requests / ValueError on failure.
 
-    Returns the normalised dict. The caller logs the request and
-    the outcome — success or the exact failure.
+    Returns the normalised dict. When ``log`` is given (a
+    ``log(level, message)`` callable, e.g. the job log), the exact
+    request and — on failure — the status code and response body
+    are logged before the exception propagates, so the caller's
+    "lookup failed" line sits right after the evidence.
     """
     asin = (asin or "").strip().upper()
     if not asin:
         raise ValueError("No ASIN supplied for metadata lookup")
     url = f"{api_url.rstrip('/')}/books/{asin}"
-    resp = requests.get(url, timeout=TIMEOUT,
-                        headers={"Accept": "application/json"})
+    resp = _audnexus_get(log, url)
     if resp.status_code == 404:
         raise ValueError(f"audnexus: no book found for ASIN {asin} (HTTP 404)")
     resp.raise_for_status()
-    data = resp.json()
+    data = _parse_json(log, resp, url)
     if not data or not data.get("title"):
         raise ValueError(f"audnexus: empty/incomplete response for ASIN {asin}")
     if not data.get("chapters"):
-        data["chapters"] = _fetch_chapters(asin, api_url)
+        data["chapters"] = _fetch_chapters(asin, api_url, log)
     result = normalise(data)
     result["asin"] = asin
     return result
 
 
 def search_all(title: str, author: str = "",
-               api_url: str = DEFAULT_API_URL) -> list[dict]:
+               api_url: str = DEFAULT_API_URL, log=None) -> list[dict]:
     """All matches for a title/author search, normalised, best first
     as the API returns them. Chapters are NOT fetched here — the
     caller fetches them for the one edition it actually picks (see
     search_best), so a 5-edition search costs one request, not six.
 
     Raises on failure / no match. The search endpoint may return a
-    list or a single object.
+    list or a single object. When ``log`` is given, the exact
+    request (``GET .../books/search?q=<title> <author>``) and —
+    on failure — the status code and response body are logged
+    before the exception propagates.
     """
     if not title:
         raise ValueError("No title supplied for metadata search")
     url = f"{api_url.rstrip('/')}/books/search"
     query = " ".join(p for p in (title.strip(), author.strip()) if p)
-    resp = requests.get(url, params={"q": query}, timeout=TIMEOUT,
-                        headers={"Accept": "application/json"})
+    resp = _audnexus_get(log, url, params={"q": query})
     resp.raise_for_status()
-    data = resp.json()
+    data = _parse_json(log, resp, url)
     if isinstance(data, list):
         books = data
     elif isinstance(data, dict) and data.get("title"):
@@ -337,13 +421,13 @@ def pick_best_edition(candidates: list[dict], duration_sec: float,
 
 def search_best(title: str, author: str = "", duration_sec: float = 0,
                 file_count: int | None = None,
-                api_url: str = DEFAULT_API_URL) -> dict:
+                api_url: str = DEFAULT_API_URL, log=None) -> dict:
     """Search, then keep the edition that matches the files (see
     pick_best_edition) — with its chapter list fetched. Raises when
     nothing matches: the caller treats that as 'no lookup, move on',
     never as a blocker.
     """
-    candidates = search_all(title, author, api_url)
+    candidates = search_all(title, author, api_url, log)
     best = pick_best_edition(candidates, duration_sec, file_count)
     if best is None:
         raise ValueError(
@@ -351,7 +435,7 @@ def search_best(title: str, author: str = "", duration_sec: float = 0,
             f"{duration_sec:.0f}s file closely enough to trust")
     if not best.get("chapters") and best.get("asin"):
         best["chapters"] = _normalise_chapters(
-            _fetch_chapters(best["asin"], api_url))
+            _fetch_chapters(best["asin"], api_url, log))
         # Chapters can also supply the runtime when the record lacks it.
         if not best.get("runtime_seconds") and best["chapters"]:
             total = sum(c.get("length_sec") or 0 for c in best["chapters"])
@@ -361,16 +445,18 @@ def search_best(title: str, author: str = "", duration_sec: float = 0,
     return best
 
 
-def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL) -> dict:
+def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL,
+           log=None) -> dict:
     """Best-effort title/author search. Raises on failure / no match.
 
     The current API's search is ``GET /books/search?q=<query>``
     (one free-text query — title and author combined); the old
-    ``/books?title=`` route 404s, so it is not used.
+    ``/books?title=`` route 404s, so it is not used. When ``log``
+    is given, the exact request and any error detail are logged.
     """
-    candidates = search_all(title, author, api_url)
+    candidates = search_all(title, author, api_url, log)
     book = candidates[0]
     if not book.get("chapters") and book.get("asin"):
         book["chapters"] = _normalise_chapters(
-            _fetch_chapters(book["asin"], api_url))
+            _fetch_chapters(book["asin"], api_url, log))
     return book

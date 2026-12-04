@@ -1935,11 +1935,16 @@ def job_metadata(job_id):
                   f"Metadata lookup requested: asin={asin or '(none)'} "
                   f"title={title or '(none)'} author={author or '(none)'} "
                   f"api={api_url}")
+    # The metadata functions log the exact request (URL, params,
+    # headers) and any error body into this job's log, right
+    # before the "lookup failed" line below.
+    meta_log = lambda level, msg: flog.log_event(  # noqa: E731
+        job_id, "metadata", level, msg)
     try:
         if asin:
-            result = meta_mod.fetch_by_asin(asin, api_url)
+            result = meta_mod.fetch_by_asin(asin, api_url, meta_log)
         elif title:
-            result = meta_mod.search(title, author, api_url)
+            result = meta_mod.search(title, author, api_url, meta_log)
         else:
             raise ValueError("Give an ASIN or a title to look up — nothing supplied.")
         flog.log_info(job_id, "metadata",
@@ -2532,7 +2537,7 @@ def job_approve_api(job_id):
             flog.log_warn(job_id, "health",
                           f"Approve overwrote an existing file in Plex: {dest}",
                           outcome="warning")
-        os.replace(review_path, dest)
+        build_mod.move_file(review_path, dest)
     except OSError as exc:
         flog.log_error(job_id, "health",
                        f"Approve FAILED moving {review_path} to {dest}: {exc}",
@@ -2887,7 +2892,7 @@ def _place_direct(job_id: str):
             rel = os.path.relpath(dest, s["output_dir"])
             review_path = os.path.join(review_base, rel)
             os.makedirs(os.path.dirname(review_path), exist_ok=True)
-            os.replace(stage_path, review_path)
+            build_mod.move_file(stage_path, review_path)
             if cover_path and os.path.exists(cover_path):
                 review_cover = os.path.join(
                     os.path.dirname(review_path), "cover.jpg")
@@ -2906,7 +2911,7 @@ def _place_direct(job_id: str):
         else:
             _set_progress(job_id, 95, "placing")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            os.replace(stage_path, dest)
+            build_mod.move_file(stage_path, dest)
             if cover_path and os.path.exists(cover_path):
                 try:
                     shutil.copyfile(cover_path, plex_output.cover_path_for(dest))
@@ -3044,7 +3049,9 @@ def _run_build(job_id: str):
         meta = job.get("metadata") or {}
         if meta.get("asin") and job.get("metadata_source") != "audnexus":
             try:
-                result = meta_mod.fetch_by_asin(meta["asin"], s["audnexus_url"])
+                result = meta_mod.fetch_by_asin(
+                    meta["asin"], s["audnexus_url"],
+                    lambda level, msg: _log("metadata", level, msg))
                 job = _update_job(job_id, metadata={**meta, **result},
                                   metadata_source="audnexus")
                 meta = job["metadata"] if job else meta
@@ -3172,7 +3179,7 @@ def _run_build(job_id: str):
             rel = os.path.relpath(dest, s["output_dir"])
             review_path = os.path.join(review_base, rel)
             os.makedirs(os.path.dirname(review_path), exist_ok=True)
-            os.replace(stage_path, review_path)
+            build_mod.move_file(stage_path, review_path)
             if cover_path and os.path.exists(cover_path):
                 review_cover = os.path.join(
                     os.path.dirname(review_path), "cover.jpg")
@@ -3193,7 +3200,7 @@ def _run_build(job_id: str):
             # place in Plex (95-100%).
             _set_progress(job_id, 95, "placing")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            os.replace(stage_path, dest)
+            build_mod.move_file(stage_path, dest)
             if cover_path and os.path.exists(cover_path):
                 try:
                     shutil.copyfile(cover_path, plex_output.cover_path_for(dest))
