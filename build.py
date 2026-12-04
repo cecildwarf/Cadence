@@ -31,6 +31,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -83,6 +84,194 @@ def move_file(src: str, dest: str) -> None:
             f"Cross-device copy of {src} to {dest} is incomplete "
             f"(size mismatch) — source kept")
     os.remove(src)
+
+
+_SERIES_PREFIX_RE = re.compile(r"^\[\s*(\d+(?:\.\d+)?)\s*\]\s*(.+)$",
+                               re.DOTALL)
+
+
+def _series_position_text(position) -> str | None:
+    """Normalise a series position to its display text, or None
+    when there is no usable position. Accepts int, float or a
+    numeric string (the lookup normaliser hands us a string).
+    Whole numbers come out as a plain int ("7", never "7.0");
+    non-whole decimals come out as-is ("1.5"). Missing, null,
+    non-numeric or negative positions mean no prefix."""
+    if position is None or isinstance(position, bool):
+        return None
+    if isinstance(position, (int, float)):
+        value = float(position)
+    else:
+        try:
+            value = float(str(position).strip())
+        except (TypeError, ValueError):
+            return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    if value < 0:
+        return None
+    if value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def series_title_tag(title: str, series_position) -> str:
+    """The .m4b title tag for a book: "[N] Title" when the series
+    position is known, else the plain title. Only the position
+    number goes in the brackets — never the series name — because
+    that is what Plex displays and Plex has no setting to add it
+    itself. A title already carrying the same "[N] " prefix is
+    left alone (never double-prefixed); a stale prefix for a
+    different position is replaced with the correct one."""
+    text = _series_position_text(series_position)
+    if text is None:
+        return title
+    title = title or ""
+    if not title.strip():
+        return title
+    match = _SERIES_PREFIX_RE.match(title)
+    if match:
+        try:
+            if float(match.group(1)) == float(text):
+                return title
+        except ValueError:
+            pass
+        return f"[{text}] {match.group(2)}"
+    return f"[{text}] {title}"
+
+
+def series_sort_value(series_name, series_position) -> str | None:
+    """The ALBUMSORT value for a series book: "{series name} - {NN}".
+
+    The position is zero-padded to two digits ("Septimus Heap -
+    07") so books 1-9 sort before book 10 in players that sort on
+    this tag; positions 10+ are untouched ("10", "100"). Non-whole
+    positions stay as-is ("1.5"). The title tag keeps the plain
+    number ("[7] Fyre", never "[07]") — only the sort value pads.
+    Requires BOTH a series name and a position; either missing
+    means no ALBUMSORT (None) — callers leave any existing atom
+    alone rather than writing a half value."""
+    if not isinstance(series_name, str):
+        return None
+    name = series_name.strip()
+    if not name:
+        return None
+    text = _series_position_text(series_position)
+    if text is None:
+        return None
+    if "." not in text:
+        text = f"{int(text):02d}"
+    return f"{name} - {text}"
+
+
+def series_grouping_value(series_name, series_position) -> str | None:
+    """The grouping (CONTENTGROUP) value for a series book:
+    "{series name}, Book {N}" — "Septimus Heap, Book 7". The
+    position is the plain number, never padded: grouping is
+    display text, not a sort key. None when the name or the
+    position is missing, same rule as series_sort_value."""
+    if not isinstance(series_name, str):
+        return None
+    name = series_name.strip()
+    if not name:
+        return None
+    text = _series_position_text(series_position)
+    if text is None:
+        return None
+    return f"{name}, Book {text}"
+
+
+# Mutagen key -> ffprobe tag name for the sort/series atoms
+# Cadence writes. Verification runs through probe_format_tags,
+# so every atom written here must be visible to ffprobe.
+_ATOM_FFPROBE_NAME = {
+    "soal": "sort_album",
+    "soaa": "sort_album_artist",
+    "©grp": "grouping",
+    "----:com.apple.iTunes:SERIES": "SERIES",
+    "----:com.apple.iTunes:SERIES-PART": "SERIES-PART",
+}
+_FFPROBE_ATOM_KEY = {v: k for k, v in _ATOM_FFPROBE_NAME.items()}
+
+
+def series_atoms(series_name, series_position) -> dict:
+    """The series atoms for a book as {mutagen key: [value]}:
+    ALBUMSORT (soal), grouping (©grp), and the Audible-style
+    SERIES / SERIES-PART freeform atoms. {} when the name or the
+    position is missing — write nothing, leave any existing
+    atoms alone. Companion atoms, and why these four:
+      * soal — the sort key; the padded value is what puts
+        book 7 before book 10.
+      * ©grp — grouping, "Series, Book #"; ffmpeg writes it
+        too, but it rides along here so all four share one
+        writer and one verification.
+      * SERIES / SERIES-PART — the Audible convention other
+        players read for series name + position.
+    NOT written: the movement atoms (©mvn/©mvi/©mvc) — mutagen
+    writes them and reads them back, but ffprobe never reports
+    them, so Cadence could not verify they stuck; Plex does not
+    use movement atoms for audiobooks. If that ever changes
+    they are one mutagen line each."""
+    sort = series_sort_value(series_name, series_position)
+    if sort is None:
+        return {}
+    name = str(series_name).strip()
+    text = _series_position_text(series_position)
+    return {
+        "soal": [sort],
+        "©grp": [series_grouping_value(series_name, series_position)],
+        "----:com.apple.iTunes:SERIES": [name.encode("utf-8")],
+        "----:com.apple.iTunes:SERIES-PART": [text.encode("utf-8")],
+    }
+
+
+def _atoms_from_tags(tags: dict) -> dict:
+    """The series/sort atoms already on a file, as {mutagen key:
+    [value]} — the carry-over set for a rewrite that must not
+    wipe them. ``tags`` is an ffprobe tag dict (probe_format_tags)."""
+    out = {}
+    for ffprobe_name, key in _FFPROBE_ATOM_KEY.items():
+        value = (tags.get(ffprobe_name) or "").strip()
+        if value:
+            out[key] = [value.encode("utf-8")
+                        if key.startswith("----:") else value]
+    return out
+
+
+def _write_sort_atoms(path: str, atoms: dict) -> None:
+    """Write {mutagen key: [value]} sort/series atoms onto an
+    .m4b via mutagen, then verify every one reads back via
+    ffprobe. Raises BuildError when a value does not stick.
+    No-op when ``atoms`` is empty. ffmpeg cannot write these
+    atoms — -metadata album_sort and an ffmetadata album_sort
+    are both dropped on a stream copy (verified: only grouping
+    survives ffmpeg) — so mutagen is the writer here, and
+    ffprobe is the check."""
+    if not atoms:
+        return
+    try:
+        from mutagen.mp4 import MP4
+        audio = MP4(path)
+        for key, values in atoms.items():
+            audio[key] = values
+        audio.save()
+    except Exception as exc:
+        raise BuildError(
+            f"Could not write sort tags on {path}: {exc}") from exc
+    got = probe_format_tags(path)
+    for key, values in atoms.items():
+        expected = values[0]
+        if isinstance(expected, bytes):
+            expected = expected.decode("utf-8")
+        label = {"soal": "ALBUMSORT",
+                 "soaa": "Album Artist Sort"}.get(
+                     key, _ATOM_FFPROBE_NAME[key])
+        if (got.get(_ATOM_FFPROBE_NAME[key]) or "").strip() != \
+                expected.strip():
+            raise BuildError(
+                f"{label} did not stick on {path} (reads "
+                f"{(got.get(_ATOM_FFPROBE_NAME[key]) or '')!r}, "
+                f"expected {expected!r})")
 
 
 def probe(path: str) -> dict:
@@ -218,12 +407,23 @@ def write_ffmetadata(chapters: list[dict], path: str,
 
 
 def rewrite_chapters(src: str, chapters: list[dict], dest: str,
-                     temp_dir: str, log=None) -> dict:
+                     temp_dir: str, log=None,
+                     series_position=None, series_name=None) -> dict:
     """Rewrite one file's chapter list in place (via a staging
     file): stream-copy audio/video, replace chapters + global tags
     from an ffmetadata file. No re-encode — this is a remux, so it
     runs in seconds. The source's own tags are carried through, so
-    the file keeps its title/author/cover.
+    the file keeps its title/author/cover. When ``series_position``
+    is given, the title tag is written as "[N] Title" (see
+    series_title_tag) — the rewrite already touches the tags, so
+    the prefix rides along; a file that needs no rewrite is never
+    opened just for the prefix. When ``series_name`` is given too,
+    the series atoms (ALBUMSORT + companions, see series_atoms)
+    are written via mutagen after the remux — ffmpeg drops them.
+    With no series info the file's own sort/series atoms are
+    carried over instead: the ffmetadata route above drops
+    soal/soaa/SERIES, so without this a chapter rewrite would
+    silently wipe them.
 
     Returns {"duration", "size", "chapters": n}. Raises BuildError
     on failure; ``dest`` is never left partial.
@@ -240,6 +440,9 @@ def rewrite_chapters(src: str, chapters: list[dict], dest: str,
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp_meta = os.path.join(temp_dir, "rewrite-ffmetadata.txt")
     tags = probe_format_tags(src)
+    if series_position is not None:
+        tags["title"] = series_title_tag(tags.get("title", ""),
+                                         series_position)
     write_ffmetadata(chapters, tmp_meta, metadata=tags)
     cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error",
            "-i", src, "-i", tmp_meta,
@@ -263,8 +466,147 @@ def rewrite_chapters(src: str, chapters: list[dict], dest: str,
         raise BuildError(
             f"Chapter rewrite wrote {len(got)} chapters, expected "
             f"{len(chapters)} — refusing to trust {dest}")
+    # Series atoms (mutagen — ffmpeg drops them): a known series
+    # writes the new values; with no series info the file's own
+    # atoms are carried over, so the rewrite cannot wipe them.
+    atoms = series_atoms(series_name, series_position) or \
+        _atoms_from_tags(tags)
+    _write_sort_atoms(dest, atoms)
     return {"duration": info["duration"], "size": info["size"],
             "chapters": len(got)}
+
+
+def rewrite_title_tag(src: str, title: str, dest: str,
+                      temp_dir: str, log=None,
+                      artist: str | None = None,
+                      artist_sort: str | None = None,
+                      genre: str | None = None,
+                      album_sort: str | None = None,
+                      series_name: str | None = None,
+                      series_position=None) -> dict:
+    """Retag one .m4b's title (and its album mirror) via a staging
+    file: stream-copy, no re-encode. Chapters and cover ride along
+    untouched (-map 0, -map_chapters 0, -c copy); only the tags
+    change, so a batch update never re-encodes a book just to fix
+    its tags. The album tag mirrors the title, as it does on a
+    fresh build (build_m4b). Optional overrides, all None by
+    default (leave the tag as it is):
+      artist — Album Artist (``album_artist``), written by ffmpeg;
+      artist_sort — Album Artist Sort (``soaa`` atom), written by
+        mutagen (ffmpeg cannot write sort atoms — neither
+        -metadata nor an ffmetadata file lands them);
+      genre — Genre tag, written by ffmpeg.
+      album_sort — a NEW ALBUMSORT value, written by mutagen;
+        wins over the carried-over ``soal`` when given.
+      series_name / series_position — when both are given, the
+        series atoms (ALBUMSORT + companions, see series_atoms)
+        are written via mutagen; they win over the carried-over
+        atoms per key.
+    The file's existing ALBUMSORT (``soal``), Album Artist Sort
+    (``soaa``) and series atoms (grouping, SERIES, SERIES-PART),
+    when present and not overridden here, are carried over as-is:
+    ffmpeg's stream copy drops sort atoms, so without this the
+    retag would silently wipe them. ``dest`` is a
+    staging path in the temp folder — the caller moves it into
+    place with move_file() once this returns. The rewrite is
+    verified before it is trusted: the duration must be unchanged
+    and every tag written must read back as written, or ``dest``
+    is removed and BuildError raised. Returns {"duration", "size"}.
+    """
+    def _log(stage, level, msg, **kw):
+        if log is not None:
+            log(stage, level, msg, **kw)
+
+    title = (title or "").strip()
+    if not title:
+        raise BuildError("rewrite_title_tag called with an empty title.")
+    if not os.path.exists(src):
+        raise BuildError(f"Input file missing for title rewrite: {src}")
+    os.makedirs(temp_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    before = probe(src)
+    before_tags = probe_format_tags(src)
+    # The source's own sort/series atoms, carried over: the stream
+    # copy below drops them, so they have to be re-applied, or the
+    # retag would silently wipe them. A new series value wins over
+    # the carried-over atoms per key; an explicit album_sort
+    # override wins over the carried-over soal, and an explicit
+    # artist_sort override wins over the carried-over soaa.
+    effective = _atoms_from_tags(before_tags)
+    effective.update(series_atoms(series_name, series_position))
+    if album_sort is not None and album_sort.strip():
+        effective["soal"] = [album_sort.strip()]
+    if artist_sort is not None:
+        effective["soaa"] = [artist_sort]
+    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error",
+           "-i", src, "-map", "0", "-map_chapters", "0",
+           "-c", "copy",
+           "-metadata", f"title={title}",
+           "-metadata", f"album={title}"]
+    if artist is not None:
+        cmd += ["-metadata", f"album_artist={artist}"]
+    if genre is not None:
+        cmd += ["-metadata", f"genre={genre}"]
+    cmd += ["-f", "mp4", dest]
+    _log("build", "INFO",
+         f"Retagging title on {os.path.basename(src)} to {title!r} "
+         f"(stream-copy, no re-encode)")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=3600)
+    except FileNotFoundError as exc:
+        raise BuildError(f"ffmpeg not found on this system: {exc}") from exc
+    if proc.returncode != 0:
+        raise BuildError(
+            f"ffmpeg title rewrite failed for {src} "
+            f"(exit {proc.returncode}): {proc.stderr.strip()[-2000:]}")
+    after = probe(dest)
+    if abs(after["duration"] - before["duration"]) > 1.0:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Title rewrite changed the duration "
+            f"({before['duration']:.1f}s -> {after['duration']:.1f}s) "
+            f"— refusing to trust {dest}")
+    got = probe_format_tags(dest)
+    if (got.get("title") or "").strip() != title:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Title rewrite did not stick on {dest} (tag reads "
+            f"{(got.get('title') or '')!r}, expected {title!r})")
+    if artist is not None and \
+            (got.get("album_artist") or "").strip() != artist:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Album Artist rewrite did not stick on {dest} (tag reads "
+            f"{(got.get('album_artist') or '')!r}, expected {artist!r})")
+    if genre is not None and \
+            (got.get("genre") or "").strip() != genre:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Genre rewrite did not stick on {dest} (tag reads "
+            f"{(got.get('genre') or '')!r}, expected {genre!r})")
+    if effective:
+        try:
+            _write_sort_atoms(dest, effective)
+        except BuildError:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            raise
+    return {"duration": after["duration"], "size": after["size"]}
 
 
 def write_concat_list(files: list[str], path: str) -> None:
@@ -384,8 +726,14 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
              f"Re-encoding audio to AAC {bitrate}, {sample_rate} Hz stereo")
     if cover_ok:
         cmd += ["-c:v", "copy", "-disposition:v", "attached_pic"]
-    cmd += ["-metadata", f"title={metadata.get('title', '')}",
-            "-metadata", f"album={metadata.get('title', '')}",
+    # Series title tag: a book with a known series position is
+    # tagged "[N] Title" (number only, no series name) — that is
+    # what Plex displays. The album tag mirrors the title, as it
+    # always has; no position means the plain title.
+    display_title = series_title_tag(metadata.get("title", ""),
+                                     metadata.get("series_position"))
+    cmd += ["-metadata", f"title={display_title}",
+            "-metadata", f"album={display_title}",
             "-metadata", f"album_artist={metadata.get('author', '')}",
             "-metadata", f"artist={metadata.get('narrator') or metadata.get('author', '')}",
             "-metadata", f"genre={metadata.get('genre', '')}",
@@ -484,6 +832,14 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
             f"The merge is incomplete or padded; output kept at {tmp_out} "
             f"for inspection, NOT placed in the Plex library."
         )
+
+    # Series atoms: ALBUMSORT + companions via mutagen — ffmpeg
+    # drops album_sort (verified), so the atoms go on after the
+    # encode and are verified before the file moves to Plex. No
+    # series info means no atoms (a fresh build has none to
+    # carry over).
+    _write_sort_atoms(tmp_out, series_atoms(
+        metadata.get("series"), metadata.get("series_position")))
 
     move_file(tmp_out, output_path)
     size = os.path.getsize(output_path)

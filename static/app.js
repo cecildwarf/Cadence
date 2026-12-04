@@ -80,7 +80,7 @@
     b.addEventListener("click", () => showTab(b.dataset.tab));
   });
   function showTab(name) {
-    ["browse", "queue", "review", "cleanup", "job", "jobs", "logs", "settings"].forEach((t) => {
+    ["browse", "queue", "review", "batch", "cleanup", "job", "jobs", "logs", "settings"].forEach((t) => {
       $("tab-" + t).classList.toggle("hidden", t !== name);
     });
     if (name === "queue") loadQueue();
@@ -98,6 +98,15 @@
     if (data.mounted_root) mountedRoot = data.mounted_root;
     if (data.settings && data.settings.timezone) appTz = data.settings.timezone;
     $("inbox-path").textContent = (data.settings && data.settings.inbox_dir) || "(not set yet — finish setup)";
+    // Batch tab: prefill the saved categories (only when the
+    // field is empty, so a typed value is never clobbered) and
+    // set the Build-collections button state from the Plex
+    // settings.
+    if (data.settings && data.settings.categories !== undefined && !$("batch-categories").value) {
+      $("batch-categories").value = data.settings.categories;
+    }
+    batchPlexConfigured = !!(data.settings && data.settings.plex_url && data.settings.plex_token_set);
+    updateCollectionsButton();
     const errs = data.startup_errors || [];
     const setup = data.setup_required;
     if (setup && !setupDismissed) {
@@ -981,6 +990,205 @@
     loadReview(); loadHealth(); loadJobs();
   });
   $("review-refresh").addEventListener("click", loadReview);
+
+  /* --- Batch update tab --- */
+  // One-button scan: small fixes (title prefix, folder layout,
+  // author canonicalisation, Genre categories) apply themselves;
+  // problems are listed with their reason and an Approve /
+  // Don't approve choice per problem, and only apply when
+  // approved. The scan also outputs the per-series list (the
+  // preview for building Plex collections by hand) and, when
+  // Plex is configured, offers to build the collections in Plex
+  // itself. The scan is started by tapping Scan, not on tab
+  // open — a big library with lookups can take a while.
+  let batchProblems = [];
+  let batchSeriesList = [];
+  let batchPlexConfigured = false;
+  function updateCollectionsButton() {
+    const btn = $("batch-build-collections"), msg = $("batch-collections-msg");
+    if (!batchPlexConfigured) {
+      btn.disabled = true;
+      msg.textContent = "Set the Plex URL and token in Settings to build collections.";
+    } else if (!batchSeriesList.length) {
+      btn.disabled = true;
+      msg.textContent = "Scan first — the series list is the preview of what will be built.";
+    } else {
+      btn.disabled = false;
+      msg.textContent = "Builds one collection per series in the audiobook library, in reading order.";
+    }
+  }
+  function batchChangesHtml(p) {
+    let html = "";
+    if (p.new_title) html += "<div class='meta-line'>Title: " + esc(p.current_title) + " → <strong>" + esc(p.new_title) + "</strong></div>";
+    if (p.new_album_sort) html += "<div class='meta-line'>Album sort: " + esc(p.current_album_sort || "(none)") + " → <strong>" + esc(p.new_album_sort) + "</strong></div>";
+    if (p.new_artist || p.new_artist_sort) {
+      html += "<div class='meta-line'>Author: " + esc(p.raw_author || p.author || "(none)") + " → <strong>" + esc(p.new_artist || p.raw_author || p.author || "(none)") + "</strong>";
+      if (p.new_artist_sort) html += " · sort: " + esc(p.current_artist_sort || "(none)") + " → <strong>" + esc(p.new_artist_sort) + "</strong>";
+      html += "</div>";
+    }
+    if (p.new_genre) html += "<div class='meta-line'>Genre: " + esc(p.current_genre || "(none)") + " → <strong>" + esc(p.new_genre) + "</strong></div>";
+    if (p.new_folder) html += "<div class='meta-line'>Folder: " + esc(p.current_folder) + " → <strong>" + esc(p.new_folder) + "</strong></div>";
+    return html;
+  }
+  function seriesPlainText(series) {
+    const lines = [series.series];
+    (series.books || []).forEach((b) => {
+      lines.push((b.position ? b.position + ". " : "") + b.title + " — " + (b.author || "(unknown author)"));
+    });
+    return lines.join("\n");
+  }
+  function renderSeriesList(seriesList) {
+    const wrap = $("batch-series-list");
+    wrap.innerHTML = "";
+    if (!seriesList.length) {
+      wrap.innerHTML = "<p class='hint'>No series found in the Plex folder.</p>";
+      return;
+    }
+    seriesList.forEach((s) => {
+      const div = document.createElement("div");
+      div.className = "jobrow";
+      let html = "<span class='filename'>" + esc(s.series) + " (" + s.books.length + " book" + (s.books.length === 1 ? "" : "s") + ")</span>"
+        + "<div class='row'><button class='secondary' data-copy-series='1' type='button'>📋 Copy list</button></div>"
+        + "<ul class='clean'>";
+      (s.books || []).forEach((b) => {
+        html += "<li><div class='meta-line'>" + (b.position ? "<strong>" + esc(b.position) + ".</strong> " : "") + esc(b.title) + " — " + esc(b.author || "(unknown author)") + "</div></li>";
+      });
+      html += "</ul>";
+      div.innerHTML = html;
+      div.querySelector("[data-copy-series]").addEventListener("click", async (ev) => {
+        await copyText(seriesPlainText(s), null);
+        flashCopied(ev.currentTarget);
+      });
+      wrap.appendChild(div);
+    });
+  }
+  function renderSplits(splits, note) {
+    const list = $("batch-splits-list");
+    list.innerHTML = "";
+    if (!splits.length) {
+      list.innerHTML = "<li class='jobrow'>No author splits — every author appears in one form.</li>";
+      return;
+    }
+    if (note) {
+      const banner = document.createElement("li");
+      banner.innerHTML = "<div class='banner warn'>" + esc(note) + "</div>";
+      list.appendChild(banner);
+    }
+    splits.forEach((s) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      li.innerHTML = "<span class='filename'>" + esc(s.canonical) + "</span>"
+        + "<div class='meta-line'>Appeared as: " + s.forms.map((f) => esc(f)).join(" · ") + " — fixed to “" + esc(s.canonical) + "”.</div>";
+      list.appendChild(li);
+    });
+  }
+  async function scanBatch() {
+    const btn = $("batch-scan"), msg = $("batch-msg");
+    const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
+    btn.disabled = true; btn.textContent = "Scanning…";
+    msg.textContent = "Scanning the Plex folder…";
+    appliedList.innerHTML = ""; problemsList.innerHTML = "";
+    $("batch-series-list").innerHTML = "";
+    $("batch-collections-list").innerHTML = "";
+    const { data } = await api("/api/batch-update/scan", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ categories: $("batch-categories").value }) });
+    btn.disabled = false; btn.textContent = "🔍 Scan & fix Plex folder";
+    if (!data || !data.ok) {
+      msg.textContent = "✕ Scan failed: " + ((data && data.error) || "unknown error");
+      return;
+    }
+    const applied = data.applied || [], problems = data.problems || [];
+    batchProblems = problems;
+    batchSeriesList = data.series_list || [];
+    batchPlexConfigured = !!data.plex_configured;
+    msg.textContent = data.scanned + " book(s) scanned · " + applied.length + " fixed · "
+      + data.already_fine + " already fine"
+      + (problems.length ? " · " + problems.length + " need approval" : "");
+    if (!applied.length) appliedList.innerHTML = "<li class='jobrow'>Nothing fixed this time.</li>";
+    applied.forEach((p) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
+        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
+        + batchChangesHtml(p);
+      appliedList.appendChild(li);
+    });
+    if (!problems.length) problemsList.innerHTML = "<li class='jobrow'>No problems — nothing needs approval.</li>";
+    problems.forEach((p, i) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      let html = "<span class='filename'>" + esc(p.title) + "</span>"
+        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
+        + "<div class='banner warn'><strong>Needs approval:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
+        + batchChangesHtml(p);
+      if (p.can_approve) {
+        html += "<div class='row'><button data-approve='1'>✓ Approve</button>"
+          + "<button class='secondary' data-deny='1'>✕ Don't approve</button></div>";
+      }
+      li.innerHTML = html;
+      if (p.can_approve) {
+        li.querySelector("[data-approve]").addEventListener("click", async (ev) => {
+          const abtn = ev.currentTarget;
+          abtn.disabled = true; abtn.textContent = "Applying…";
+          const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [batchProblems[i]] }) });
+          if (rdata && rdata.ok && (rdata.applied || []).length) {
+            li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
+              + "<div class='meta-line'>Approved and applied.</div>" + batchChangesHtml(p);
+          } else {
+            const reason = ((rdata && rdata.skipped && rdata.skipped[0] && rdata.skipped[0].reason)
+              || (rdata && rdata.error) || "unknown error");
+            abtn.disabled = false; abtn.textContent = "✓ Approve";
+            msg.textContent = "✕ Approve failed: " + reason;
+          }
+        });
+        li.querySelector("[data-deny]").addEventListener("click", () => { li.remove(); });
+      }
+      problemsList.appendChild(li);
+    });
+    renderSplits(data.author_splits || [], data.author_split_note || "");
+    renderSeriesList(batchSeriesList);
+    updateCollectionsButton();
+  }
+  async function buildCollections() {
+    const btn = $("batch-build-collections"), msg = $("batch-collections-msg");
+    const list = $("batch-collections-list");
+    btn.disabled = true; btn.textContent = "Building…";
+    msg.textContent = "Building collections in Plex…";
+    list.innerHTML = "";
+    const { data } = await api("/api/batch-update/collections", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ series_list: batchSeriesList }) });
+    btn.disabled = false; btn.textContent = "📚 Build collections in Plex";
+    if (!data || !data.ok) {
+      msg.textContent = "✕ Collections failed: " + ((data && data.error) || "unknown error");
+      updateCollectionsButton();
+      return;
+    }
+    const results = data.results || [];
+    const made = results.filter((r) => r.status === "created").length;
+    const updated = results.filter((r) => r.status === "updated").length;
+    msg.textContent = results.length + " series · " + made + " created · " + updated + " updated"
+      + (data.section ? " · in “" + data.section.title + "”" : "");
+    if (!results.length) list.innerHTML = "<li class='jobrow'>No series to build.</li>";
+    results.forEach((r) => {
+      const li = document.createElement("li");
+      li.className = "jobrow";
+      let line = "<span class='filename'>" + esc(r.series) + "</span><div class='meta-line'>";
+      if (r.status === "created") line += "✓ Created with " + r.added + " book(s).";
+      else if (r.status === "updated") line += "✓ Updated — " + r.added + " book(s) added.";
+      else if (r.status === "skipped") line += "Skipped — " + esc(r.reason || "");
+      else line += "✕ Failed — " + esc(r.reason || "unknown error");
+      if (r.missing && r.missing.length) line += " Not in Plex yet: " + r.missing.map((m) => esc(m)).join(", ") + ".";
+      line += "</div>";
+      li.innerHTML = line;
+      list.appendChild(li);
+    });
+    updateCollectionsButton();
+  }
+  $("batch-scan").addEventListener("click", scanBatch);
+  $("batch-build-collections").addEventListener("click", buildCollections);
+  $("batch-save-categories").addEventListener("click", async () => {
+    const msg = $("batch-msg");
+    const { data } = await api("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ categories: $("batch-categories").value }) });
+    msg.textContent = (data && data.ok) ? "✓ Categories saved." : "✕ Save failed: " + ((data && data.error) || "unknown error");
+  });
 
   /* --- Cleanup tab --- */
   function fmtBytes(n) {

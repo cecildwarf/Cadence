@@ -197,6 +197,28 @@ def test_direct_place_writes_metadata_chapters_when_none_embedded(
         ["Prologue", "One"]
 
 
+def test_direct_place_prefixes_title_when_rewriting(
+        client, monkeypatch):
+    api, tmp = client
+    cover = tmp / "cover.jpg"
+    _cover_jpg(str(cover))
+    book = tmp / "inbox" / "book.m4b"
+    _complete_m4b(str(book), [], str(cover))
+    monkeypatch.setattr(meta_mod, "search_best",
+                        lambda *a, **k: _lookup_record(
+                            series="Septimus Heap", series_position="7"))
+    resp = api.post("/api/jobs", json={"file": "book.m4b"})
+    assert resp.get_json()["route"] == "direct"
+    job_id = resp.get_json()["job"]["id"]
+    app_mod._place_direct(job_id)
+    job = app_mod.load_job(job_id)
+    assert job["status"] == "done"
+    dest = job["output_path"]
+    assert os.path.exists(dest)
+    assert build_mod.probe_format_tags(dest).get("title") == \
+        "[7] The Tagged Book"
+
+
 def test_direct_place_held_when_health_fails(client, monkeypatch):
     api, tmp = client
     cover = tmp / "cover.jpg"

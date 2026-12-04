@@ -61,6 +61,8 @@ import requests
 from flask import Flask, jsonify, render_template, request, Response, send_file
 
 import backoff as backoff_mod
+import batch_update as batch_mod
+import plex_collections as plex_coll
 import build as build_mod
 import chapters as chapters_mod
 import cleanup as cleanup_mod
@@ -123,6 +125,11 @@ DEFAULTS = {
     # Empty = no window, run any time.
     "run_start": os.environ.get("RUN_START", ""),
     "run_end": os.environ.get("RUN_END", ""),
+    # Batch-update categories: the named genres ("Fantasy; LitRPG"),
+    # written into each book's Genre tag by the batch scan,
+    # ";"-separated, merged with the genres already on the file.
+    # Empty = the scan leaves Genre tags alone.
+    "categories": os.environ.get("CATEGORIES", ""),
 }
 
 AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav"}
@@ -1589,9 +1596,13 @@ def settings_api():
     merged = dict(SETTINGS)
     for key in ("inbox_dir", "output_dir", "processed_dir", "review_dir",
                 "temp_dir", "bitrate",
-                "audnexus_url", "keep_originals", "timezone"):
+                "audnexus_url", "keep_originals", "timezone", "categories"):
         if key in data and str(data[key]).strip():
             merged[key] = str(data[key]).strip()
+    # Explicitly clearing the categories means "no categories" —
+    # the whitelist loop above only writes non-empty values.
+    if "categories" in data and not str(data["categories"]).strip():
+        merged["categories"] = ""
     # --- Backoff settings (see backoff.py) --------------------------
     if "backoff_enabled" in data:
         merged["backoff_enabled"] = bool(data["backoff_enabled"])
@@ -2716,6 +2727,139 @@ def temp_check_delete_api():
     return jsonify({"ok": True, "size": size})
 
 
+def _batch_log(stage, level, msg, **kw):
+    """build.py's log(stage, level, msg) shape -> the app log."""
+    if level == "ERROR":
+        flog.log_error(None, "batch-update", msg, **kw)
+    elif level == "WARN":
+        flog.log_warn(None, "batch-update", msg, **kw)
+    else:
+        flog.log_info(None, "batch-update", msg, **kw)
+
+
+def _batch_lookup(title: str, author: str, duration: float):
+    """Audnexus edition lookup for the batch scan. Best-effort:
+    any failure returns None and the scan moves on without it —
+    a lookup must never block a scan, and the 25% runtime guard
+    in pick_best_edition keeps a wrong edition out."""
+    try:
+        return meta_mod.search_best(
+            title, author, duration, file_count=1,
+            api_url=SETTINGS.get("audnexus_url") or meta_mod.DEFAULT_API_URL)
+    except Exception:
+        return None
+
+
+@app.route("/api/batch-update/scan", methods=["POST"])
+def batch_update_scan_api():
+    """One-button scan: walk the Plex folder, auto-apply the small
+    fixes (title prefix, folder corrections, author canonicalisation,
+    Genre categories), and return what was fixed plus the flagged
+    problems for approval. Small fixes need no approval; problems
+    never apply themselves. The scan body may carry "categories"
+    (string or list) — when absent, the saved Settings categories
+    are used. Also returns the per-series list (for building Plex
+    collections by hand) and any author-split flags."""
+    output_dir = (SETTINGS.get("output_dir") or "").strip()
+    if not output_dir or not os.path.isdir(output_dir):
+        return jsonify({"ok": False, "error": "Plex folder not set."}), 400
+    data = request.get_json(force=True, silent=True) or {}
+    if "categories" in data:
+        categories = batch_mod.parse_categories(data.get("categories"))
+    else:
+        categories = batch_mod.parse_categories(
+            SETTINGS.get("categories") or "")
+    result = batch_mod.run_scan(output_dir, _temp_dir(),
+                                lookup_fn=_batch_lookup, log=_batch_log,
+                                categories=categories)
+    flog.log_info(None, "batch-update",
+                  f"Scan: {result['scanned']} book(s), "
+                  f"{len(result['applied'])} fixed, "
+                  f"{result['already_fine']} already fine, "
+                  f"{len(result['problems'])} problem(s).",
+                  outcome="success")
+    plex_configured = bool((SETTINGS.get("plex_url") or "").strip()
+                           and (SETTINGS.get("plex_token") or "").strip())
+    return jsonify({"ok": True, "output_dir": output_dir,
+                    "plex_configured": plex_configured, **result})
+
+
+@app.route("/api/batch-update/collections", methods=["POST"])
+def batch_update_collections_api():
+    """Build Plex collections for the series the scan found —
+    user-initiated (the "Build collections in Plex" button),
+    never automatic during the scan. One collection per series
+    in the audiobook section only. The body carries the scan's
+    "series_list"; Cadence resolves the books to Plex albums
+    itself. Live verification against the real Plex is not
+    possible from this VM (the 401 hop) — the request shapes
+    are verified against a mock Plex in tests, and a run on the
+    home server is the final proof."""
+    plex_url = (SETTINGS.get("plex_url") or "").strip()
+    plex_token = (SETTINGS.get("plex_token") or "").strip()
+    if not plex_url or not plex_token:
+        return jsonify({"ok": False,
+                        "error": "Plex not configured — set the "
+                                 "Plex URL and token in Settings."}), 400
+    output_dir = (SETTINGS.get("output_dir") or "").strip()
+    if not output_dir or not os.path.isdir(output_dir):
+        return jsonify({"ok": False, "error": "Plex folder not set."}), 400
+    data = request.get_json(force=True, silent=True) or {}
+    result = plex_coll.build_collections(
+        plex_url, plex_token, output_dir,
+        data.get("series_list") or [], log=_batch_log)
+    if not result.get("ok"):
+        flog.log_error(None, "batch-update",
+                       f"Build collections failed: "
+                       f"{result.get('error')}")
+        return jsonify({"ok": False,
+                        "error": result.get("error")
+                        or "Plex collections failed."}), 400
+    flog.log_info(None, "batch-update",
+                  f"Build collections: "
+                  f"{len(result['results'])} series, section "
+                  f"{result['section']['title']!r}.",
+                  outcome="success")
+    return jsonify({"ok": True, **result})
+
+
+@app.route("/api/batch-update/approve", methods=["POST"])
+def batch_update_approve_api():
+    """Apply flagged problems the user approved, one row at a time.
+    Each row is re-validated at apply time (file still exists,
+    still in the Plex folder, current title/folder still match
+    the scan) — a row that changed since the scan is skipped,
+    never forced. Approval is what authorises an overwrite of an
+    existing destination file; nothing else sets that flag."""
+    data = request.get_json(force=True, silent=True) or {}
+    rows = data.get("rows") or []
+    if not isinstance(rows, list) or not rows:
+        return jsonify({"ok": False, "error": "No rows selected."}), 400
+    output_dir = (SETTINGS.get("output_dir") or "").strip()
+    if not output_dir or not os.path.isdir(output_dir):
+        return jsonify({"ok": False, "error": "Plex folder not set."}), 400
+    temp_dir = _temp_dir()
+    applied, skipped = [], []
+    for row in rows:
+        if not isinstance(row, dict):
+            skipped.append({"path": "", "reason": "Bad row."})
+            continue
+        result = batch_mod.apply_row(row, output_dir, temp_dir,
+                                     log=_batch_log,
+                                     allow_overwrite=True)
+        if result.get("ok"):
+            applied.append(result)
+        else:
+            skipped.append({
+                "path": result.get("path") or row.get("path") or "",
+                "reason": result.get("reason") or "Skipped."})
+    flog.log_info(None, "batch-update",
+                  f"Approve: {len(applied)} applied, "
+                  f"{len(skipped)} skipped.",
+                  outcome="success" if applied else "FAIL")
+    return jsonify({"ok": True, "applied": applied, "skipped": skipped})
+
+
 @app.route("/api/jobs/<job_id>/health")
 def job_health_api(job_id):
     job = load_job(job_id)
@@ -3098,7 +3242,14 @@ def _place_direct(job_id: str):
                  outcome="success")
             result = build_mod.rewrite_chapters(
                 src, update, stage_path, s["temp_dir"],
-                log=lambda stage, level, msg, **kw: _log(stage, level, msg, **kw))
+                log=lambda stage, level, msg, **kw: _log(stage, level, msg, **kw),
+                # The rewrite already touches the tags, so a known
+                # series position rides along as "[N] Title" and a
+                # known series name + position rides along as
+                # ALBUMSORT + companions. A file that needs no
+                # rewrite is never opened just for the tags.
+                series_position=meta.get("series_position"),
+                series_name=meta.get("series"))
             placed_duration = result["duration"]
             placed_size = result["size"]
         else:

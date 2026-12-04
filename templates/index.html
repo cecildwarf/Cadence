@@ -14,12 +14,14 @@
 <nav class="tabs" aria-label="Sections">
   <!-- Tab order follows the book's journey: pick it (Browse) →
        check/fix it (Current book) → build it (Queue) → approve it
-       if held (Health check) → delete the originals (Cleanup) →
+       if held (Health check) → fix books already in Plex
+       (Batch update) → delete the originals (Cleanup) →
        history (Jobs) → diagnostics (Logs) → setup (Settings). -->
   <button data-tab="browse" class="secondary">📂 Browse</button>
   <button data-tab="job" class="secondary">📖 Current book</button>
   <button data-tab="queue" class="secondary">⏳ Queue <span id="queue-count-badge" class="badge queued hidden"></span></button>
   <button data-tab="review" class="secondary">🩺 Health check <span id="review-count-badge" class="badge needs_health_review hidden"></span></button>
+  <button data-tab="batch" class="secondary">🔄 Batch update</button>
   <button data-tab="cleanup" class="secondary">🧹 Cleanup</button>
   <button data-tab="jobs" class="secondary">📋 Jobs</button>
   <button data-tab="logs" class="secondary">📜 Logs</button>
@@ -78,6 +80,34 @@
     <h3>Temp folder</h3>
     <p id="temp-check-msg" class="hint" role="status"></p>
     <ul class="clean" id="temp-check-list"></ul>
+  </section>
+
+  <!-- BATCH UPDATE -->
+  <section class="card hidden" id="tab-batch">
+    <h2>🔄 Batch update</h2>
+    <label for="batch-categories">Categories</label>
+    <div class="row">
+      <input id="batch-categories" placeholder="Fantasy; LitRPG" autocomplete="off">
+      <button id="batch-save-categories" class="secondary" type="button">💾 Save</button>
+    </div>
+    <p class="hint">Plex: set the library's Genre source to Embedded tags.</p>
+    <div class="row">
+      <button id="batch-scan" class="secondary">🔍 Scan &amp; fix Plex folder</button>
+    </div>
+    <p id="batch-msg" class="hint" role="status"></p>
+    <h3>Fixed</h3>
+    <ul class="clean" id="batch-applied-list"></ul>
+    <h3>Needs approval</h3>
+    <ul class="clean" id="batch-problems-list"></ul>
+    <h3>Author splits</h3>
+    <ul class="clean" id="batch-splits-list"></ul>
+    <h3>Series</h3>
+    <div class="row">
+      <button id="batch-build-collections" class="secondary" disabled>📚 Build collections in Plex</button>
+    </div>
+    <p id="batch-collections-msg" class="hint" role="status">Set the Plex URL and token in Settings to build collections.</p>
+    <div id="batch-series-list"></div>
+    <ul class="clean" id="batch-collections-list"></ul>
   </section>
 
   <!-- CLEANUP -->
