@@ -1023,8 +1023,20 @@
     btn.disabled = false;
     btn.textContent = "🔍 Scan & fix Plex folder";
   }
+  function batchFixRemaining(data) {
+    // Countdown during the applying stage, or null when there
+    // is nothing to fix (total 0 / unknown) — then the plain
+    // "Applying fixes…" text stands on its own, with no countdown.
+    const total = data.progress_fix_total || 0;
+    if (data.stage !== "applying" || total <= 0) return null;
+    return { total: total, remaining: data.progress_fix_remaining || 0 };
+  }
   function batchProgressText(data) {
-    if (data.stage === "applying") return "Applying fixes…";
+    if (data.stage === "applying") {
+      const fix = batchFixRemaining(data);
+      return fix ? "Applying fixes… " + fix.remaining + " left"
+                 : "Applying fixes…";
+    }
     return "Scanning… " + (data.progress_scanned || 0) + " book(s)";
   }
   function batchSetHeadingCounts(fixed, problems) {
@@ -1036,8 +1048,16 @@
   function batchRunningSummary(data) {
     // Live summary while a scan runs: the same shape as the
     // finished message, so the counts climb as fixes land — the
-    // detail lists still wait for the end.
-    let s = batchProgressText(data);
+    // detail lists still wait for the end. During applying the
+    // remaining count ticks down ("23 of 49 remaining").
+    let s;
+    const fix = batchFixRemaining(data);
+    if (fix) {
+      s = "Applying fixes… " + fix.remaining + " of " + fix.total
+        + " remaining";
+    } else {
+      s = batchProgressText(data);
+    }
     const fixed = data.progress_applied || 0,
           probs = data.progress_problems || 0,
           fine = data.progress_already_fine || 0;

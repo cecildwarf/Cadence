@@ -6,8 +6,10 @@ Stuck = a finished .m4b staging file ({job}-output.m4b or
 active jobs are never listed. Place retries the move into the
 job's recorded Plex destination (refusing when it already
 exists); Delete removes the stray file after the UI confirms.
-Shared intermediates are leftover clutter, listed only when no
-build is running — mid-build they are live.
+Shared build intermediates (ffmetadata.txt, concat.txt, ...) are
+never listed — every build overwrites them under fixed names, so
+they can never accumulate; listing them after every build was
+pure noise. Leftovers are orphaned per-job covers only.
 """
 import os
 import sys
@@ -192,24 +194,46 @@ def test_delete_refuses_active_job_file(client):
     assert os.path.exists(tmp_path / "data" / "temp" / "active2-output.m4b")
 
 
-def test_leftovers_listed_only_when_no_build_running(client):
+def test_shared_intermediates_never_listed(client):
     c, tmp_path = client
-    _stage(tmp_path, "ffmetadata.txt", size=64)
-    _stage(tmp_path, "output.m4b", size=128)
+    for name in ("ffmetadata.txt", "concat.txt", "output.m4b",
+                 "rewrite-ffmetadata.txt"):
+        _stage(tmp_path, name, size=64)
     data = _check(c)
-    assert {s["filename"] for s in data["leftovers"]} == {"ffmetadata.txt", "output.m4b"}
+    assert data["leftovers"] == []
     assert data["stuck"] == []
-    # While a build runs, the shared intermediates are live — hidden.
+    # Not deletable through the endpoint either — they are not
+    # listed, so there is nothing to delete.
+    res = c.post("/api/temp-check/delete", json={"filename": "ffmetadata.txt"})
+    assert res.status_code == 409
+    # Still never listed while a build runs.
     _job(tmp_path, "busy1", "building")
     data = _check(c)
     assert data["leftovers"] == []
-    # Leftover delete works.
-    res = c.post("/api/temp-check/delete", json={"filename": "ffmetadata.txt"})
-    assert res.status_code == 409  # build running: not listed, not deletable
-    app_mod.save_job({**app_mod.load_job("busy1"), "status": "failed"})
-    res = c.post("/api/temp-check/delete", json={"filename": "ffmetadata.txt"})
+
+
+def test_leftovers_only_covers_stuck_still_listed(client):
+    c, tmp_path = client
+    for name in ("ffmetadata.txt", "concat.txt", "output.m4b",
+                 "rewrite-ffmetadata.txt"):
+        _stage(tmp_path, name, size=64)
+    _stage(tmp_path, "gone-cover.jpg", size=32)
+    _job(tmp_path, "failed9", "failed")
+    _stage(tmp_path, "failed9-output.m4b", size=512)
+    data = _check(c)
+    assert [s["filename"] for s in data["leftovers"]] == ["gone-cover.jpg"]
+    assert [s["filename"] for s in data["stuck"]] == ["failed9-output.m4b"]
+
+
+def test_leftover_cover_delete_works(client):
+    c, tmp_path = client
+    _stage(tmp_path, "gone-cover.jpg", size=32)
+    data = _check(c)
+    assert [s["filename"] for s in data["leftovers"]] == ["gone-cover.jpg"]
+    res = c.post("/api/temp-check/delete", json={"filename": "gone-cover.jpg"})
     assert res.status_code == 200
-    assert not os.path.exists(tmp_path / "data" / "temp" / "ffmetadata.txt")
+    assert not os.path.exists(tmp_path / "data" / "temp" / "gone-cover.jpg")
+    assert _check(c)["leftovers"] == []
 
 
 def test_orphan_cover_listed_active_cover_hidden(client):

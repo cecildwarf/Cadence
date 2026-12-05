@@ -2545,8 +2545,6 @@ def review_api():
 # This check lists those strays so they can be placed or deleted.
 
 TEMP_STAGING_SUFFIXES = ("-output.m4b", "-place.m4b")
-TEMP_LEFTOVER_NAMES = ("ffmetadata.txt", "concat.txt", "output.m4b",
-                       "rewrite-ffmetadata.txt")
 
 
 def _fmt_age(seconds: float) -> str:
@@ -2569,16 +2567,17 @@ def _temp_check() -> dict:
 
     Stuck = a finished .m4b staging file whose job is not active
     (failed, cancelled, done, or no job record at all). Files from
-    active jobs are never listed. Shared intermediates are only
-    listed when no build is running — mid-build they are live.
+    active jobs are never listed. Leftovers are orphaned per-job
+    covers only — the shared build intermediates (ffmetadata.txt,
+    concat.txt, output.m4b, rewrite-ffmetadata.txt) are
+    overwritten by every build under fixed names, so they can
+    never accumulate and are never listed.
     """
     temp_dir = _temp_dir()
     stuck, leftovers = [], []
     if not temp_dir or not os.path.isdir(temp_dir):
         return {"temp_dir": temp_dir, "stuck": stuck, "leftovers": leftovers}
     jobs = {j.get("id"): j for j in list_jobs()}
-    any_building = any(j.get("status") == "building"
-                       for j in jobs.values())
     now = time.time()
     for name in sorted(os.listdir(temp_dir)):
         path = os.path.join(temp_dir, name)
@@ -2608,17 +2607,17 @@ def _temp_check() -> dict:
                 "destination": dest,
             })
             continue
-        # Leftover clutter: shared intermediates (live while a build
-        # runs) and orphaned per-job covers.
-        if name in TEMP_LEFTOVER_NAMES:
-            if any_building:
-                continue
-        elif name.endswith("-cover.jpg"):
-            owner = jobs.get(name[: -len("-cover.jpg")])
-            if owner is not None and \
-                    owner.get("status") in ACTIVE_JOB_STATUSES:
-                continue
-        else:
+        # Leftover clutter is orphaned per-job covers only. The
+        # shared intermediates (ffmetadata.txt, concat.txt,
+        # output.m4b, rewrite-ffmetadata.txt) are regenerating
+        # build inputs, overwritten by every build under fixed
+        # names — they can never accumulate, and listing them
+        # after every build was pure noise.
+        if not name.endswith("-cover.jpg"):
+            continue
+        owner = jobs.get(name[: -len("-cover.jpg")])
+        if owner is not None and \
+                owner.get("status") in ACTIVE_JOB_STATUSES:
             continue
         leftovers.append({"filename": name, "size": size,
                           "age_sec": age_sec, "age": _fmt_age(age_sec)})
@@ -2791,6 +2790,7 @@ def _batch_scan_default_state() -> dict:
         "progress_scanned": 0, "progress_total": None,
         "progress_applied": 0, "progress_problems": 0,
         "progress_already_fine": 0,
+        "progress_fix_total": 0, "progress_fix_remaining": 0,
         "output_dir": "", "plex_configured": False,
         "scanned": 0, "already_fine": 0,
         "applied": [], "problems": [], "author_splits": [],
@@ -2843,7 +2843,8 @@ def _get_batch_scan_state() -> dict:
 
 def _batch_scan_save_progress(scanned=None, total=None, stage=None,
                               applied=None, problems=None,
-                              already_fine=None) -> None:
+                              already_fine=None, fix_total=None,
+                              fix_remaining=None) -> None:
     """Persist scan progress and live fix counts, throttled to ~1
     write/sec so a big library does not rewrite the state file
     per book (a stage change always writes through). A poller
@@ -2873,6 +2874,10 @@ def _batch_scan_save_progress(scanned=None, total=None, stage=None,
             state["progress_problems"] = problems
         if already_fine is not None:
             state["progress_already_fine"] = already_fine
+        if fix_total is not None:
+            state["progress_fix_total"] = fix_total
+        if fix_remaining is not None:
+            state["progress_fix_remaining"] = fix_remaining
         _save_batch_scan_state(state)
         _batch_scan_progress_saved_at = now
 
@@ -2883,13 +2888,18 @@ def _batch_scan_progress(scanned: int, total: int, stage: str) -> None:
 
 
 def _batch_scan_counts(applied: int, problems: int,
-                       already_fine: int) -> None:
+                       already_fine: int, fix_total=None,
+                       fix_remaining=None) -> None:
     """counts_fn for the scan: live fixed / needs-approval /
-    already-fine counts, under the same ~1/sec throttle as
-    progress — the detail lists still wait for the end, but the
-    summary counts climb while the scan runs."""
+    already-fine counts, plus the fix countdown (total fixable
+    files, and how many are still left to fix), under the same
+    ~1/sec throttle as progress — the detail lists still wait
+    for the end, but the summary counts climb while the scan
+    runs and the remaining count ticks down to 0."""
     _batch_scan_save_progress(applied=applied, problems=problems,
-                              already_fine=already_fine)
+                              already_fine=already_fine,
+                              fix_total=fix_total,
+                              fix_remaining=fix_remaining)
 
 
 def _run_batch_scan(output_dir: str, temp_dir: str,
@@ -2918,6 +2928,8 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
                 "progress_applied": len(result["applied"]),
                 "progress_problems": len(result["problems"]),
                 "progress_already_fine": result["already_fine"],
+                "progress_fix_total": result["fix_total"],
+                "progress_fix_remaining": 0,
                 "plex_configured": plex_configured,
                 "scanned": result["scanned"],
                 "already_fine": result["already_fine"],

@@ -771,18 +771,31 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     total, stage), when given, is called as books are scanned
     (stage "scanning") and as fixes are applied (stage
     "applying") so a caller can show live progress.
-    counts_fn(applied, problems, already_fine), when given, is
-    called with the live fix summary counts: once when the
-    collection phase finishes (already_fine is known then, even
-    though no fix has been applied yet) and after every proposal
-    is applied or flagged, so a caller can show the counts
-    climbing while the detail lists still wait for the end.
+    counts_fn(applied, problems, already_fine, fix_total,
+    fix_remaining), when given, is called with the live fix
+    summary counts: once when the collection phase finishes
+    (already_fine is known then, even though no fix has been
+    applied yet) and after every proposal is applied or flagged,
+    so a caller can show the counts climbing while the detail
+    lists still wait for the end. fix_total is the number of
+    proposals that will actually be auto-fixed (needs_approval
+    proposals are flagged, never fixed, so they are not in it);
+    fix_remaining is fix_total minus the fixable proposals
+    processed so far (applied OK or failed — a failed apply
+    becomes a problem, but the file is no longer left to fix in
+    this pass), so it counts down to 0 as the applying stage
+    proceeds. The return also carries "fix_total".
     """
     collected = scan_output_dir(output_dir, lookup_fn,
                                 categories=categories,
                                 progress_fn=progress_fn)
     applied: list[dict] = []
     problems: list[dict] = []
+    # Proposals that will actually be auto-fixed: the
+    # needs_approval ones are flagged, never fixed.
+    fix_total = sum(1 for p in collected["proposals"]
+                    if not p["needs_approval"])
+    fix_done = 0
     for item in collected["skipped"]:
         problems.append({
             "path": item["path"], "rel_path": item["rel_path"],
@@ -803,8 +816,10 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
         })
     if counts_fn is not None:
         # Collection is done: already_fine is known now, before
-        # any fix has been applied.
-        counts_fn(0, len(problems), collected["already_fine"])
+        # any fix has been applied. Nothing is left to fix yet —
+        # remaining starts at the fixable total.
+        counts_fn(0, len(problems), collected["already_fine"],
+                  fix_total, fix_total)
     for proposal in collected["proposals"]:
         if proposal["needs_approval"]:
             problems.append({**proposal,
@@ -815,7 +830,8 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
                             collected["scanned"], "applying")
             if counts_fn is not None:
                 counts_fn(len(applied), len(problems),
-                          collected["already_fine"])
+                          collected["already_fine"],
+                          fix_total, fix_total - fix_done)
             continue
         result = apply_row(proposal, output_dir, temp_dir, log=log)
         if result.get("ok"):
@@ -824,12 +840,17 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
         else:
             problems.append({**proposal, "reason": result["reason"],
                              "can_approve": True})
+        # A fixable proposal has been processed either way —
+        # applied OK or failed (now a problem) — so one fewer
+        # file is left to fix.
+        fix_done += 1
         if progress_fn is not None:
             progress_fn(collected["scanned"],
                         collected["scanned"], "applying")
         if counts_fn is not None:
             counts_fn(len(applied), len(problems),
-                      collected["already_fine"])
+                      collected["already_fine"],
+                      fix_total, fix_total - fix_done)
     # Authors in two forms across the library, grouped by an
     # order-insensitive key on the Album Artist tag AS READ
     # (before the auto-fix). The fix itself already ran above;
@@ -859,6 +880,7 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     return {"scanned": collected["scanned"], "applied": applied,
             "already_fine": collected["already_fine"],
             "problems": problems,
+            "fix_total": fix_total,
             "author_splits": author_splits,
             "author_split_note":
                 AUTHOR_SPLIT_NOTE if author_splits else "",

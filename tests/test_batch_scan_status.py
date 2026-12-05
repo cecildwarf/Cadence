@@ -131,7 +131,7 @@ def _mixed_library(tmp_path):
 
 def _fake_result():
     return {"scanned": 0, "already_fine": 0, "applied": [],
-            "problems": [], "author_splits": [],
+            "problems": [], "fix_total": 0, "author_splits": [],
             "author_split_note": "", "series_list": []}
 
 
@@ -372,15 +372,20 @@ def test_run_scan_reports_live_counts(tmp_path):
     result = batch_mod.run_scan(
         str(out), str(tmp_path / "temp"),
         lookup_fn=lambda *a: None,
-        counts_fn=lambda a, p, f: calls.append((a, p, f)))
+        counts_fn=lambda a, p, f, t, r: calls.append((a, p, f, t, r)))
     assert result["scanned"] == 3
     assert len(result["applied"]) == 1
     assert len(result["problems"]) == 2
     assert result["already_fine"] == 0
-    assert calls[0] == (0, 0, 0)
-    assert (1, 0, 0) in calls
-    assert (1, 1, 0) in calls
-    assert calls[-1] == (1, 2, 0)
+    assert result["fix_total"] == 1
+    # Remaining starts at the fixable total (1: only Flyte is
+    # auto-fixable; Queste/Syren need approval) and hits 0 once
+    # the single fix is applied; flagging the two problems does
+    # not move it.
+    assert calls[0] == (0, 0, 0, 1, 1)
+    assert (1, 0, 0, 1, 0) in calls
+    assert (1, 1, 0, 1, 0) in calls
+    assert calls[-1] == (1, 2, 0, 1, 0)
     assert all(c[2] == 0 for c in calls)
 
 
@@ -528,3 +533,141 @@ def test_frontend_shows_live_counts():
     # Completion sets the heading counts from the final results,
     # so a refresh after completion matches the lists.
     assert "batchSetHeadingCounts(applied.length, problems.length)" in js
+
+# --- Fix countdown -------------------------------------------------------
+
+def test_fix_remaining_advances_while_applying(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    monkeypatch.setattr(app_mod, "_BATCH_SCAN_PROGRESS_SAVE_INTERVAL", 0)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_scan(*args, **kwargs):
+        progress = kwargs["progress_fn"]
+        counts = kwargs["counts_fn"]
+        started.set()
+        progress(1, 3, "scanning")
+        time.sleep(0.25)
+        progress(3, 3, "applying")
+        counts(0, 0, 1, 2, 2)
+        time.sleep(0.25)
+        counts(1, 0, 1, 2, 1)
+        time.sleep(0.25)
+        counts(2, 0, 1, 2, 0)
+        assert release.wait(timeout=30)
+        return _fake_result()
+
+    monkeypatch.setattr(batch_mod, "run_scan", fake_run_scan)
+    res = c.post("/api/batch-update/scan")
+    assert res.get_json()["status"] == "running"
+    assert started.wait(timeout=10)
+    seen_total, seen_remaining = [], []
+    lists_empty_while_counting = False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        data = c.get("/api/batch-update/status").get_json()
+        if data["status"] != "running":
+            break
+        seen_total.append(data.get("progress_fix_total") or 0)
+        seen_remaining.append(data.get("progress_fix_remaining") or 0)
+        if (data.get("progress_fix_total") or 0) == 2 and \
+                data.get("applied") == [] and data.get("problems") == []:
+            lists_empty_while_counting = True
+        time.sleep(0.05)
+    release.set()
+    done = _wait_status(c)
+    assert done["status"] == "done"
+    assert max(seen_total) == 2, \
+        f"fix total never observed: {seen_total}"
+    assert 2 in seen_remaining and 1 in seen_remaining, \
+        f"remaining never counted down: {seen_remaining}"
+    assert lists_empty_while_counting, \
+        "detail lists were never observed empty while remaining counted down"
+
+
+def test_fix_remaining_survives_refresh(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    monkeypatch.setattr(app_mod, "_BATCH_SCAN_PROGRESS_SAVE_INTERVAL", 0)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_scan(*args, **kwargs):
+        progress = kwargs["progress_fn"]
+        counts = kwargs["counts_fn"]
+        started.set()
+        progress(3, 3, "applying")
+        counts(1, 0, 2, 3, 2)
+        assert release.wait(timeout=30)
+        return _fake_result()
+
+    monkeypatch.setattr(batch_mod, "run_scan", fake_run_scan)
+    res = c.post("/api/batch-update/scan")
+    assert res.get_json()["status"] == "running"
+    assert started.wait(timeout=10)
+    deadline = time.monotonic() + 10
+    live = None
+    while time.monotonic() < deadline:
+        live = c.get("/api/batch-update/status").get_json()
+        if live["status"] == "running" and \
+                live.get("progress_fix_remaining") == 2:
+            break
+        time.sleep(0.05)
+    assert live is not None and live["status"] == "running"
+    assert live["stage"] == "applying"
+    assert live["progress_fix_total"] == 3
+    assert live["progress_fix_remaining"] == 2
+    # A refresh mid-apply restores the remaining count — and the
+    # detail lists are still empty, not half-rendered.
+    fresh = app_mod.app.test_client()
+    data = fresh.get("/api/batch-update/status").get_json()
+    assert data["status"] == "running"
+    assert data["stage"] == "applying"
+    assert data["progress_fix_total"] == 3
+    assert data["progress_fix_remaining"] == 2
+    assert data["applied"] == []
+    assert data["problems"] == []
+    on_disk = json.load(open(tmp_path / "data" / "batch_scan.json",
+                             encoding="utf-8"))
+    assert on_disk["progress_fix_total"] == 3
+    assert on_disk["progress_fix_remaining"] == 2
+    release.set()
+    done = _wait_status(c)
+    assert done["status"] == "done"
+
+
+def test_no_countdown_when_nothing_to_fix(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    # Empty Plex folder: nothing scanned, nothing to fix.
+    res = c.post("/api/batch-update/scan")
+    assert res.get_json()["status"] == "running"
+    done = _wait_status(c)
+    assert done["status"] == "done"
+    assert done["scanned"] == 0
+    assert done["progress_fix_total"] == 0
+    assert done["progress_fix_remaining"] == 0
+    on_disk = json.load(open(tmp_path / "data" / "batch_scan.json",
+                             encoding="utf-8"))
+    assert on_disk["progress_fix_total"] == 0
+    assert on_disk["progress_fix_remaining"] == 0
+
+
+def test_frontend_shows_fix_remaining():
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    js = open(os.path.join(base, "static", "app.js"),
+              encoding="utf-8").read()
+    # Countdown helper + persisted fields drive the display.
+    assert "batchFixRemaining" in js
+    assert "progress_fix_total" in js
+    assert "progress_fix_remaining" in js
+    # Button countdown ("23 left") and status-line countdown
+    # ("23 of 49 remaining"); no countdown when total is 0.
+    assert '"Applying fixes… " + fix.remaining + " left"' in js
+    assert '" of " + fix.total' in js
+    assert '" remaining"' in js
+    # The running summary uses the countdown; the scanning stage
+    # display is unchanged.
+    assert "batchRunningSummary" in js
+    assert '"Scanning… " + (data.progress_scanned || 0) + " book(s)"' in js
