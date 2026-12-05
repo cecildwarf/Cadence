@@ -755,7 +755,7 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
 
 def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
              log=None, categories: list[str] | None = None,
-             progress_fn=None) -> dict:
+             progress_fn=None, counts_fn=None) -> dict:
     """One-button scan: walk the completed folder, auto-apply the
     small fixes, and flag the rest as problems for approval.
 
@@ -771,6 +771,12 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     total, stage), when given, is called as books are scanned
     (stage "scanning") and as fixes are applied (stage
     "applying") so a caller can show live progress.
+    counts_fn(applied, problems, already_fine), when given, is
+    called with the live fix summary counts: once when the
+    collection phase finishes (already_fine is known then, even
+    though no fix has been applied yet) and after every proposal
+    is applied or flagged, so a caller can show the counts
+    climbing while the detail lists still wait for the end.
     """
     collected = scan_output_dir(output_dir, lookup_fn,
                                 categories=categories,
@@ -795,6 +801,10 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             "flag_reason": item["reason"],
             "reason": item["reason"], "can_approve": False,
         })
+    if counts_fn is not None:
+        # Collection is done: already_fine is known now, before
+        # any fix has been applied.
+        counts_fn(0, len(problems), collected["already_fine"])
     for proposal in collected["proposals"]:
         if proposal["needs_approval"]:
             problems.append({**proposal,
@@ -803,6 +813,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             if progress_fn is not None:
                 progress_fn(collected["scanned"],
                             collected["scanned"], "applying")
+            if counts_fn is not None:
+                counts_fn(len(applied), len(problems),
+                          collected["already_fine"])
             continue
         result = apply_row(proposal, output_dir, temp_dir, log=log)
         if result.get("ok"):
@@ -814,6 +827,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
         if progress_fn is not None:
             progress_fn(collected["scanned"],
                         collected["scanned"], "applying")
+        if counts_fn is not None:
+            counts_fn(len(applied), len(problems),
+                      collected["already_fine"])
     # Authors in two forms across the library, grouped by an
     # order-insensitive key on the Album Artist tag AS READ
     # (before the auto-fix). The fix itself already ran above;

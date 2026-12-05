@@ -1027,6 +1027,32 @@
     if (data.stage === "applying") return "Applying fixes…";
     return "Scanning… " + (data.progress_scanned || 0) + " book(s)";
   }
+  function batchSetHeadingCounts(fixed, problems) {
+    // Live counts beside the Fixed / Needs approval headings.
+    // Empty while nothing has been fixed or flagged yet.
+    $("batch-applied-count").textContent = fixed ? " · " + fixed : "";
+    $("batch-problems-count").textContent = problems ? " · " + problems : "";
+  }
+  function batchRunningSummary(data) {
+    // Live summary while a scan runs: the same shape as the
+    // finished message, so the counts climb as fixes land — the
+    // detail lists still wait for the end.
+    let s = batchProgressText(data);
+    const fixed = data.progress_applied || 0,
+          probs = data.progress_problems || 0,
+          fine = data.progress_already_fine || 0;
+    if (fixed || probs || fine) {
+      s += " · " + fixed + " fixed · " + fine + " already fine"
+        + (probs ? " · " + probs + " need approval" : "");
+    }
+    return s + " — you can keep using other tabs.";
+  }
+  function batchShowRunning(data) {
+    batchScanBtnScanning(batchProgressText(data));
+    $("batch-msg").textContent = batchRunningSummary(data);
+    batchSetHeadingCounts(data.progress_applied || 0,
+                          data.progress_problems || 0);
+  }
   function stopBatchPolling() {
     if (batchPollTimer) { clearInterval(batchPollTimer); batchPollTimer = null; }
   }
@@ -1036,8 +1062,7 @@
       const { data } = await api("/api/batch-update/status");
       if (!data || !data.ok) return;
       if (data.status === "running") {
-        batchScanBtnScanning(batchProgressText(data));
-        $("batch-msg").textContent = batchProgressText(data) + " — you can keep using other tabs.";
+        batchShowRunning(data);
         return;
       }
       stopBatchPolling();
@@ -1053,8 +1078,7 @@
     const { data } = await api("/api/batch-update/status");
     if (!data || !data.ok) return;
     if (data.status === "running") {
-      batchScanBtnScanning(batchProgressText(data));
-      $("batch-msg").textContent = batchProgressText(data) + " — you can keep using other tabs.";
+      batchShowRunning(data);
       startBatchPolling();
     } else if (data.status === "done") {
       batchScanBtnIdle();
@@ -1072,6 +1096,7 @@
     batchProblems = problems;
     batchSeriesList = data.series_list || [];
     batchPlexConfigured = !!data.plex_configured;
+    batchSetHeadingCounts(applied.length, problems.length);
     msg.textContent = (data.scanned || 0) + " book(s) scanned · " + applied.length + " fixed · "
       + (data.already_fine || 0) + " already fine"
       + (problems.length ? " · " + problems.length + " need approval" : "");
@@ -1127,6 +1152,7 @@
     appliedList.innerHTML = ""; problemsList.innerHTML = "";
     $("batch-series-list").innerHTML = "";
     $("batch-collections-list").innerHTML = "";
+    batchSetHeadingCounts(0, 0);
     batchScanBtnScanning("Scanning…");
     $("batch-msg").textContent = "Scanning the Plex folder…";
     const { data } = await api("/api/batch-update/scan", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ categories: $("batch-categories").value }) });

@@ -356,3 +356,175 @@ def test_frontend_restores_from_status():
         "static", "style.css"), encoding="utf-8").read()
     assert ".spinner" in css
     assert "@keyframes spin" in css
+
+
+# --- Live summary counts -------------------------------------------------
+
+def test_run_scan_reports_live_counts(tmp_path):
+    # run_scan itself reports the counts: once when collection
+    # finishes (already_fine known, nothing applied yet), then
+    # after every proposal is applied or flagged.
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    (tmp_path / "temp").mkdir(parents=True)
+    _mixed_library(tmp_path)
+    calls: list = []
+    result = batch_mod.run_scan(
+        str(out), str(tmp_path / "temp"),
+        lookup_fn=lambda *a: None,
+        counts_fn=lambda a, p, f: calls.append((a, p, f)))
+    assert result["scanned"] == 3
+    assert len(result["applied"]) == 1
+    assert len(result["problems"]) == 2
+    assert result["already_fine"] == 0
+    assert calls[0] == (0, 0, 0)
+    assert (1, 0, 0) in calls
+    assert (1, 1, 0) in calls
+    assert calls[-1] == (1, 2, 0)
+    assert all(c[2] == 0 for c in calls)
+
+
+def test_live_counts_advance_while_running(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    monkeypatch.setattr(app_mod, "_BATCH_SCAN_PROGRESS_SAVE_INTERVAL", 0)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_scan(*args, **kwargs):
+        progress = kwargs["progress_fn"]
+        counts = kwargs["counts_fn"]
+        started.set()
+        progress(1, 3, "scanning")
+        time.sleep(0.25)
+        progress(2, 3, "scanning")
+        counts(0, 0, 1)
+        time.sleep(0.25)
+        progress(3, 3, "applying")
+        counts(1, 0, 1)
+        time.sleep(0.25)
+        counts(1, 1, 1)
+        assert release.wait(timeout=30)
+        return _fake_result()
+
+    monkeypatch.setattr(batch_mod, "run_scan", fake_run_scan)
+    res = c.post("/api/batch-update/scan")
+    assert res.get_json()["status"] == "running"
+    assert started.wait(timeout=10)
+    seen_applied, seen_problems, seen_fine = [], [], []
+    lists_empty_while_counted = False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        data = c.get("/api/batch-update/status").get_json()
+        if data["status"] != "running":
+            break
+        seen_applied.append(data.get("progress_applied") or 0)
+        seen_problems.append(data.get("progress_problems") or 0)
+        seen_fine.append(data.get("progress_already_fine") or 0)
+        if (data.get("progress_applied") or 0) > 0 and \
+                data.get("applied") == [] and data.get("problems") == []:
+            lists_empty_while_counted = True
+        time.sleep(0.05)
+    release.set()
+    done = _wait_status(c)
+    assert done["status"] == "done"
+    assert max(seen_applied) == 1, \
+        f"applied count never advanced: {seen_applied}"
+    assert max(seen_problems) == 1, \
+        f"problems count never advanced: {seen_problems}"
+    assert max(seen_fine) == 1, \
+        f"already-fine count never advanced: {seen_fine}"
+    assert lists_empty_while_counted, \
+        "detail lists were never observed empty while counts were live"
+
+
+def test_final_counts_match_results(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    _mixed_library(tmp_path)
+    res = c.post("/api/batch-update/scan")
+    assert res.get_json()["status"] == "running"
+    done = _wait_status(c)
+    assert done["status"] == "done"
+    assert done["progress_applied"] == len(done["applied"]) == 1
+    assert done["progress_problems"] == len(done["problems"]) == 2
+    assert done["progress_already_fine"] == done["already_fine"] == 0
+    on_disk = json.load(open(tmp_path / "data" / "batch_scan.json",
+                             encoding="utf-8"))
+    assert on_disk["progress_applied"] == 1
+    assert on_disk["progress_problems"] == 2
+    assert on_disk["progress_already_fine"] == 0
+
+
+def test_live_counts_survive_refresh(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    monkeypatch.setattr(app_mod, "_BATCH_SCAN_PROGRESS_SAVE_INTERVAL", 0)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_scan(*args, **kwargs):
+        counts = kwargs["counts_fn"]
+        started.set()
+        counts(1, 1, 2)
+        assert release.wait(timeout=30)
+        return _fake_result()
+
+    monkeypatch.setattr(batch_mod, "run_scan", fake_run_scan)
+    res = c.post("/api/batch-update/scan")
+    assert res.get_json()["status"] == "running"
+    assert started.wait(timeout=10)
+    deadline = time.monotonic() + 10
+    live = None
+    while time.monotonic() < deadline:
+        live = c.get("/api/batch-update/status").get_json()
+        if live["status"] == "running" and \
+                live.get("progress_applied") == 1:
+            break
+        time.sleep(0.05)
+    assert live is not None and live["status"] == "running"
+    assert live["progress_applied"] == 1
+    assert live["progress_problems"] == 1
+    assert live["progress_already_fine"] == 2
+    # A refresh mid-scan restores the live counts — and the
+    # detail lists are still empty, not half-rendered.
+    fresh = app_mod.app.test_client()
+    data = fresh.get("/api/batch-update/status").get_json()
+    assert data["status"] == "running"
+    assert data["progress_applied"] == 1
+    assert data["progress_problems"] == 1
+    assert data["progress_already_fine"] == 2
+    assert data["applied"] == []
+    assert data["problems"] == []
+    on_disk = json.load(open(tmp_path / "data" / "batch_scan.json",
+                             encoding="utf-8"))
+    assert on_disk["progress_applied"] == 1
+    assert on_disk["progress_problems"] == 1
+    assert on_disk["progress_already_fine"] == 2
+    release.set()
+    done = _wait_status(c)
+    assert done["status"] == "done"
+
+
+def test_frontend_shows_live_counts():
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    js = open(os.path.join(base, "static", "app.js"),
+              encoding="utf-8").read()
+    html = open(os.path.join(base, "templates", "index.html"),
+                encoding="utf-8").read()
+    css = open(os.path.join(base, "static", "style.css"),
+               encoding="utf-8").read()
+    # Count spans beside the Fixed / Needs approval headings.
+    assert 'id="batch-applied-count"' in html
+    assert 'id="batch-problems-count"' in html
+    assert "h3 .count" in css
+    # The running poller updates the heading counts + summary
+    # from the persisted progress_* fields.
+    assert "batchSetHeadingCounts" in js
+    assert "batchShowRunning" in js
+    assert "progress_applied" in js
+    assert "progress_problems" in js
+    assert "progress_already_fine" in js
+    # Completion sets the heading counts from the final results,
+    # so a refresh after completion matches the lists.
+    assert "batchSetHeadingCounts(applied.length, problems.length)" in js

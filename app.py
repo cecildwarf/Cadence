@@ -2789,6 +2789,8 @@ def _batch_scan_default_state() -> dict:
         "status": "idle", "stage": None,
         "started_at": None, "finished_at": None,
         "progress_scanned": 0, "progress_total": None,
+        "progress_applied": 0, "progress_problems": 0,
+        "progress_already_fine": 0,
         "output_dir": "", "plex_configured": False,
         "scanned": 0, "already_fine": 0,
         "applied": [], "problems": [], "author_splits": [],
@@ -2839,26 +2841,55 @@ def _get_batch_scan_state() -> dict:
         return state
 
 
-def _batch_scan_progress(scanned: int, total: int, stage: str) -> None:
-    """Persist scan progress, throttled to ~1 write/sec so a big
-    library does not rewrite the state file per book (a stage
-    change always writes through). A poller just sees a slightly
-    older count between writes — never a wrong one."""
+def _batch_scan_save_progress(scanned=None, total=None, stage=None,
+                              applied=None, problems=None,
+                              already_fine=None) -> None:
+    """Persist scan progress and live fix counts, throttled to ~1
+    write/sec so a big library does not rewrite the state file
+    per book (a stage change always writes through). A poller
+    just sees a slightly older count between writes — never a
+    wrong one. Only the fields given are updated; the rest keep
+    their last saved values."""
     global _batch_scan_progress_saved_at
     now = time.monotonic()
     with _batch_scan_lock:
         state = _load_batch_scan_state()
         if state.get("status") != "running":
             return
-        stage_changed = state.get("stage") != stage
+        stage_changed = stage is not None and state.get("stage") != stage
         if (not stage_changed
                 and now - _batch_scan_progress_saved_at
                 < _BATCH_SCAN_PROGRESS_SAVE_INTERVAL):
             return
-        state.update({"progress_scanned": scanned,
-                      "progress_total": total, "stage": stage})
+        if scanned is not None:
+            state["progress_scanned"] = scanned
+        if total is not None:
+            state["progress_total"] = total
+        if stage is not None:
+            state["stage"] = stage
+        if applied is not None:
+            state["progress_applied"] = applied
+        if problems is not None:
+            state["progress_problems"] = problems
+        if already_fine is not None:
+            state["progress_already_fine"] = already_fine
         _save_batch_scan_state(state)
         _batch_scan_progress_saved_at = now
+
+
+def _batch_scan_progress(scanned: int, total: int, stage: str) -> None:
+    """progress_fn for the scan: scanned/total/stage."""
+    _batch_scan_save_progress(scanned=scanned, total=total, stage=stage)
+
+
+def _batch_scan_counts(applied: int, problems: int,
+                       already_fine: int) -> None:
+    """counts_fn for the scan: live fixed / needs-approval /
+    already-fine counts, under the same ~1/sec throttle as
+    progress — the detail lists still wait for the end, but the
+    summary counts climb while the scan runs."""
+    _batch_scan_save_progress(applied=applied, problems=problems,
+                              already_fine=already_fine)
 
 
 def _run_batch_scan(output_dir: str, temp_dir: str,
@@ -2872,7 +2903,8 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
         result = batch_mod.run_scan(
             output_dir, temp_dir, lookup_fn=_batch_lookup,
             log=_batch_log, categories=categories,
-            progress_fn=_batch_scan_progress)
+            progress_fn=_batch_scan_progress,
+            counts_fn=_batch_scan_counts)
         plex_configured = bool((SETTINGS.get("plex_url") or "").strip()
                                and (SETTINGS.get("plex_token") or "")
                                .strip())
@@ -2883,6 +2915,9 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "progress_scanned": result["scanned"],
                 "progress_total": result["scanned"],
+                "progress_applied": len(result["applied"]),
+                "progress_problems": len(result["problems"]),
+                "progress_already_fine": result["already_fine"],
                 "plex_configured": plex_configured,
                 "scanned": result["scanned"],
                 "already_fine": result["already_fine"],

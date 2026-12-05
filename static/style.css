@@ -29,6 +29,7 @@ section.card {
 }
 h2 { font-size: 20px; margin: 0 0 8px; }
 h3 { font-size: 17px; margin: 16px 0 8px; }
+h3 .count { color: var(--muted); font-size: 15px; font-weight: normal; }
 p.hint { color: var(--muted); font-size: 15px; margin: 4px 0 12px; }
 /* Touch targets: every button / input is at least 44px tall. */
 button, input, select, textarea {
