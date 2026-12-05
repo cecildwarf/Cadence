@@ -995,13 +995,19 @@
   /* --- Batch update tab --- */
   // One-button scan: small fixes (title prefix, folder layout,
   // author canonicalisation, Genre categories) apply themselves;
-  // problems are listed with their reason and an Approve /
-  // Don't approve choice per problem, and only apply when
-  // approved. The scan also outputs the per-series list (the
-  // preview for building Plex collections by hand) and, when
-  // Plex is configured, offers to build the collections in Plex
-  // itself. The scan is started by tapping Scan, not on tab
-  // open — a big library with lookups can take a while.
+  // the results page leads with a counts-only summary (what
+  // changed in each group, no per-book rows), then the one thing
+  // that asks for a tap: the Needs your approval list — one short
+  // card per item with big Approve fix / Skip buttons right on
+  // it, above any detail. Failed applies are flagged with their
+  // reason and no buttons; the file is left as it was. Already
+  // fine is a count in the summary, nothing else. Fixed per-book
+  // detail hides behind a Show details toggle. The scan also
+  // outputs the per-series list (the preview for building Plex
+  // collections by hand) and, when Plex is configured, offers to
+  // build the collections in Plex itself. The scan is started by
+  // tapping Scan, not on tab open — a big library with lookups
+  // can take a while.
   // The scan runs in a background thread on the server and its
   // state (status, progress, full results) is persisted in ./data,
   // so a page refresh loses nothing: on tab open the tab loads
@@ -1013,6 +1019,9 @@
   let batchSeriesList = [];
   let batchPlexConfigured = false;
   let batchPollTimer = null;
+  let batchActionableCount = 0;
+  let batchAppliedCount = 0;
+  let batchAppliedDetailsOpen = false;
   function batchScanBtnScanning(text) {
     const btn = $("batch-scan");
     btn.disabled = true;
@@ -1040,10 +1049,10 @@
     return "Scanning… " + (data.progress_scanned || 0) + " book(s)";
   }
   function batchSetHeadingCounts(fixed, problems) {
-    // Live counts beside the Fixed / Needs approval headings.
+    // Live counts beside the Fixed / Needs your approval headings.
     // Empty while nothing has been fixed or flagged yet.
-    $("batch-applied-count").textContent = fixed ? " · " + fixed : "";
-    $("batch-problems-count").textContent = problems ? " · " + problems : "";
+    $("batch-applied-count").textContent = fixed ? " (" + fixed + ")" : "";
+    $("batch-problems-count").textContent = problems ? " (" + problems + ")" : "";
   }
   function batchRunningSummary(data) {
     // Live summary while a scan runs: the same shape as the
@@ -1109,19 +1118,64 @@
     }
     // idle (never scanned): leave the empty sections alone.
   }
+  function batchSummaryHtml(data) {
+    // Counts-only summary, rendered from the persisted summary
+    // (computed server-side from the same lists). No per-book
+    // rows here — the summary is what he reads first.
+    const s = data.summary;
+    if (!s) return "";
+    const plural = (n, one, many) => n + " " + (n === 1 ? one : many);
+    const f = s.fixed || {}, n = s.needs_approval || {};
+    const lines = ["<div class='meta-line'><strong>" + (s.scanned || 0) + " book(s) scanned</strong></div>"];
+    let fixedLine = "Fixed: " + (f.total || 0);
+    const fparts = [];
+    if (f.title) fparts.push(plural(f.title, "title got the [N] prefix", "titles got the [N] prefix"));
+    if (f.author) fparts.push(plural(f.author, "author normalized", "authors normalized"));
+    if (f.move) fparts.push(plural(f.move, "folder corrected", "folders corrected"));
+    if (f.albumsort) fparts.push(plural(f.albumsort, "sort field set", "sort fields set"));
+    if (f.genre) fparts.push(plural(f.genre, "genre tag set", "genre tags set"));
+    if (fparts.length) fixedLine += " — " + fparts.join(", ");
+    lines.push("<div class='meta-line'>" + esc(fixedLine) + "</div>");
+    let needLine = "Needs your approval: " + (n.total || 0);
+    const nparts = [];
+    if (n.multi_file_folder) nparts.push(plural(n.multi_file_folder, "multi-file folder", "multi-file folders"));
+    if (n.destination_exists) nparts.push(plural(n.destination_exists, "destination already exists", "destinations already exist"));
+    if (n.destination_occupied) nparts.push(plural(n.destination_occupied, "destination folder occupied", "destination folders occupied"));
+    if (n.other) nparts.push(plural(n.other, "other", "other"));
+    if (nparts.length) needLine += " — " + nparts.join(", ");
+    lines.push("<div class='meta-line'>" + esc(needLine) + "</div>");
+    if (s.failed) lines.push("<div class='meta-line'>Couldn't fix: " + s.failed + " — left as they were.</div>");
+    lines.push("<div class='meta-line'>Already fine: " + (s.already_fine || 0) + "</div>");
+    return lines.join("");
+  }
+  function batchSetAppliedDetails(open) {
+    // Fixed per-book detail hides behind the toggle — the page
+    // stays short unless he asks for more.
+    batchAppliedDetailsOpen = open;
+    $("batch-applied-list").classList.toggle("hidden", !open);
+    $("batch-applied-toggle").textContent = open
+      ? "Hide fixed details"
+      : "Show fixed details (" + batchAppliedCount + ")";
+  }
   function renderBatchResults(data) {
     const msg = $("batch-msg");
     const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
+    const failedHeading = $("batch-failed-heading"), failedList = $("batch-failed-list");
     const applied = data.applied || [], problems = data.problems || [];
     batchProblems = problems;
     batchSeriesList = data.series_list || [];
     batchPlexConfigured = !!data.plex_configured;
-    batchSetHeadingCounts(applied.length, problems.length);
-    msg.textContent = (data.scanned || 0) + " book(s) scanned · " + applied.length + " fixed · "
-      + (data.already_fine || 0) + " already fine"
-      + (problems.length ? " · " + problems.length + " need approval" : "");
+    const actionable = problems.filter((p) => p.can_approve);
+    const failed = problems.filter((p) => !p.can_approve);
+    batchActionableCount = actionable.length;
+    batchAppliedCount = applied.length;
+    batchSetHeadingCounts(applied.length, actionable.length);
+    msg.textContent = "";
+    $("batch-summary").innerHTML = batchSummaryHtml(data);
+    // Fixed: collapsed detail only, behind the toggle.
+    $("batch-applied-toggle").classList.toggle("hidden", !applied.length);
+    batchSetAppliedDetails(false);
     appliedList.innerHTML = "";
-    problemsList.innerHTML = "";
     if (!applied.length) appliedList.innerHTML = "<li class='jobrow'>Nothing fixed this time.</li>";
     applied.forEach((p) => {
       const li = document.createElement("li");
@@ -1131,37 +1185,56 @@
         + batchChangesHtml(p);
       appliedList.appendChild(li);
     });
-    if (!problems.length) problemsList.innerHTML = "<li class='jobrow'>No problems — nothing needs approval.</li>";
+    // Needs your approval: the only thing on the page that asks
+    // for a tap. One short card per item — title, reason, then
+    // the two big buttons right there, above any detail.
+    problemsList.innerHTML = "";
+    if (!actionable.length) problemsList.innerHTML = "<li class='jobrow'>Nothing needs your approval.</li>";
     problems.forEach((p, i) => {
+      if (!p.can_approve) return;
+      const li = document.createElement("li");
+      li.className = "jobrow approval-card";
+      li.innerHTML = "<span class='filename'>" + esc(p.title) + "</span>"
+        + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
+        + "<div class='banner warn'><strong>Why:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
+        + "<div class='row approval-actions'><button class='approve-btn' data-approve='1'>✓ Approve fix</button>"
+        + "<button class='skip-btn' data-deny='1'>✕ Skip</button></div>"
+        + batchChangesHtml(p);
+      li.querySelector("[data-approve]").addEventListener("click", async (ev) => {
+        const abtn = ev.currentTarget;
+        abtn.disabled = true; abtn.textContent = "Applying…";
+        const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [batchProblems[i]] }) });
+        if (rdata && rdata.ok && (rdata.applied || []).length) {
+          batchActionableCount = Math.max(0, batchActionableCount - 1);
+          batchSetHeadingCounts(batchAppliedCount, batchActionableCount);
+          li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
+            + "<div class='meta-line'>Approved and applied.</div>" + batchChangesHtml(p);
+        } else {
+          const reason = ((rdata && rdata.skipped && rdata.skipped[0] && rdata.skipped[0].reason)
+            || (rdata && rdata.error) || "unknown error");
+          abtn.disabled = false; abtn.textContent = "✓ Approve fix";
+          msg.textContent = "✕ Approve failed: " + reason;
+        }
+      });
+      li.querySelector("[data-deny]").addEventListener("click", () => {
+        batchActionableCount = Math.max(0, batchActionableCount - 1);
+        batchSetHeadingCounts(batchAppliedCount, batchActionableCount);
+        li.remove();
+      });
+      problemsList.appendChild(li);
+    });
+    // Failed applies: flagged with the reason, no buttons — the
+    // file was left exactly as it was.
+    failedHeading.classList.toggle("hidden", !failed.length);
+    $("batch-failed-count").textContent = failed.length ? " (" + failed.length + ")" : "";
+    failedList.innerHTML = "";
+    failed.forEach((p) => {
       const li = document.createElement("li");
       li.className = "jobrow";
-      let html = "<span class='filename'>" + esc(p.title) + "</span>"
+      li.innerHTML = "<span class='filename'>" + esc(p.title) + "</span>"
         + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
-        + "<div class='banner warn'><strong>Needs approval:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
-        + batchChangesHtml(p);
-      if (p.can_approve) {
-        html += "<div class='row'><button data-approve='1'>✓ Approve</button>"
-          + "<button class='secondary' data-deny='1'>✕ Don't approve</button></div>";
-      }
-      li.innerHTML = html;
-      if (p.can_approve) {
-        li.querySelector("[data-approve]").addEventListener("click", async (ev) => {
-          const abtn = ev.currentTarget;
-          abtn.disabled = true; abtn.textContent = "Applying…";
-          const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [batchProblems[i]] }) });
-          if (rdata && rdata.ok && (rdata.applied || []).length) {
-            li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
-              + "<div class='meta-line'>Approved and applied.</div>" + batchChangesHtml(p);
-          } else {
-            const reason = ((rdata && rdata.skipped && rdata.skipped[0] && rdata.skipped[0].reason)
-              || (rdata && rdata.error) || "unknown error");
-            abtn.disabled = false; abtn.textContent = "✓ Approve";
-            msg.textContent = "✕ Approve failed: " + reason;
-          }
-        });
-        li.querySelector("[data-deny]").addEventListener("click", () => { li.remove(); });
-      }
-      problemsList.appendChild(li);
+        + "<div class='banner warn'><strong>Couldn't fix:</strong> " + esc(p.reason || "Unknown problem.") + "</div>";
+      failedList.appendChild(li);
     });
     renderSplits(data.author_splits || [], data.author_split_note || "");
     renderSeriesList(batchSeriesList);
@@ -1170,6 +1243,12 @@
   async function scanBatch() {
     const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
     appliedList.innerHTML = ""; problemsList.innerHTML = "";
+    $("batch-summary").innerHTML = "";
+    $("batch-failed-list").innerHTML = "";
+    $("batch-failed-heading").classList.add("hidden");
+    $("batch-applied-toggle").classList.add("hidden");
+    batchAppliedCount = 0; batchActionableCount = 0;
+    batchSetAppliedDetails(false);
     $("batch-series-list").innerHTML = "";
     $("batch-collections-list").innerHTML = "";
     batchSetHeadingCounts(0, 0);
@@ -1304,6 +1383,9 @@
     updateCollectionsButton();
   }
   $("batch-scan").addEventListener("click", scanBatch);
+  $("batch-applied-toggle").addEventListener("click", () => {
+    batchSetAppliedDetails(!batchAppliedDetailsOpen);
+  });
   $("batch-build-collections").addEventListener("click", buildCollections);
   $("batch-save-categories").addEventListener("click", async () => {
     const msg = $("batch-msg");

@@ -753,6 +753,61 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
             "destination": final}
 
 
+def problem_reason_kinds(reason: str) -> list[str]:
+    """The reason kinds inside a needs-approval problem's reason
+    string (several can be joined with " · "): "multi_file_folder"
+    (Folder holds N audiobooks), "destination_exists"
+    (Already in Plex), "destination_occupied" (Destination folder
+    already holds an audiobook). Anything else is "other". A
+    failed apply or unreadable file carries no reason kind —
+    those are flags, not approvals."""
+    kinds: list[str] = []
+    if "Folder holds" in reason:
+        kinds.append("multi_file_folder")
+    if "Already in Plex" in reason:
+        kinds.append("destination_exists")
+    if "Destination folder already holds an audiobook" in reason:
+        kinds.append("destination_occupied")
+    return kinds
+
+
+def summarize_results(applied: list[dict], problems: list[dict],
+                      already_fine: int, scanned: int = 0) -> dict:
+    """Counts-only summary of a finished scan, derived from the
+    same lists the tab renders: {"scanned", "fixed": {"total",
+    "title", "author", "albumsort", "genre", "move"} (each kind
+    counted once per book it was applied to), "needs_approval":
+    {"total", "multi_file_folder", "destination_exists",
+    "destination_occupied", "other"} (a problem with several
+    reasons counts once in each kind it carries), "failed"
+    (flagged, non-actionable problems), "already_fine"}. No
+    per-book detail — the summary is what the tab shows first."""
+    fixed = {"total": len(applied), "title": 0, "author": 0,
+             "albumsort": 0, "genre": 0, "move": 0}
+    for row in applied:
+        for kind in row.get("applied") or []:
+            if kind in fixed:
+                fixed[kind] += 1
+    needs = {"total": 0, "multi_file_folder": 0,
+             "destination_exists": 0, "destination_occupied": 0,
+             "other": 0}
+    failed = 0
+    for problem in problems:
+        if problem.get("failed"):
+            failed += 1
+            continue
+        needs["total"] += 1
+        kinds = problem_reason_kinds(
+            problem.get("reason") or problem.get("flag_reason") or "")
+        if not kinds:
+            kinds = ["other"]
+        for kind in kinds:
+            needs[kind] += 1
+    return {"scanned": scanned, "fixed": fixed,
+            "needs_approval": needs, "failed": failed,
+            "already_fine": already_fine}
+
+
 def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
              log=None, categories: list[str] | None = None,
              progress_fn=None, counts_fn=None) -> dict:
@@ -762,15 +817,19 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     Returns {"scanned", "applied" (rows that were fixed, with
     their "applied" list), "already_fine", "problems" (flagged
     proposals with "reason" + "can_approve", plus unreadable
-    files with can_approve False), "author_splits" (authors
-    appearing in two forms across the library, with
+    files and failed applies with can_approve False and
+    "failed" True — flagged, never actionable), "summary"
+    (counts-only, see summarize_results), "author_splits"
+    (authors appearing in two forms across the library, with
     "author_split_note"), "series_list" (every series found,
     with its books in reading order, for building Plex
     collections by hand)}. A small fix that fails mid-apply
-    becomes a problem too (approve = retry). progress_fn(done,
-    total, stage), when given, is called as books are scanned
-    (stage "scanning") and as fixes are applied (stage
-    "applying") so a caller can show live progress.
+    becomes a flagged failure (can_approve False, "failed"
+    True) — the file is left exactly as it was, with no
+    Approve/Deny offered. progress_fn(done, total, stage), when
+    given, is called as books are scanned (stage "scanning")
+    and as fixes are applied (stage "applying") so a caller can
+    show live progress.
     counts_fn(applied, problems, already_fine, fix_total,
     fix_remaining), when given, is called with the live fix
     summary counts: once when the collection phase finishes
@@ -813,6 +872,7 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             "folder_file_count": 0,
             "flag_reason": item["reason"],
             "reason": item["reason"], "can_approve": False,
+            "failed": True,
         })
     if counts_fn is not None:
         # Collection is done: already_fine is known now, before
@@ -838,8 +898,12 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             applied.append({**proposal, "applied": result["applied"],
                             "destination": result["destination"]})
         else:
+            # A failed apply is a flag, not an approval: the
+            # file is left as it was, and no Approve/Deny is
+            # offered for it. "failed" marks it distinctly from
+            # the needs-approval problems.
             problems.append({**proposal, "reason": result["reason"],
-                             "can_approve": True})
+                             "can_approve": False, "failed": True})
         # A fixable proposal has been processed either way —
         # applied OK or failed (now a problem) — so one fewer
         # file is left to fix.
@@ -880,6 +944,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     return {"scanned": collected["scanned"], "applied": applied,
             "already_fine": collected["already_fine"],
             "problems": problems,
+            "summary": summarize_results(
+                applied, problems, collected["already_fine"],
+                scanned=collected["scanned"]),
             "fix_total": fix_total,
             "author_splits": author_splits,
             "author_split_note":

@@ -519,7 +519,7 @@ def test_frontend_shows_live_counts():
                 encoding="utf-8").read()
     css = open(os.path.join(base, "static", "style.css"),
                encoding="utf-8").read()
-    # Count spans beside the Fixed / Needs approval headings.
+    # Count spans beside the Fixed / Needs your approval headings.
     assert 'id="batch-applied-count"' in html
     assert 'id="batch-problems-count"' in html
     assert "h3 .count" in css
@@ -531,8 +531,10 @@ def test_frontend_shows_live_counts():
     assert "progress_problems" in js
     assert "progress_already_fine" in js
     # Completion sets the heading counts from the final results,
-    # so a refresh after completion matches the lists.
-    assert "batchSetHeadingCounts(applied.length, problems.length)" in js
+    # so a refresh after completion matches the lists — the
+    # problems count is the actionable (needs-approval) count,
+    # not every flagged problem.
+    assert "batchSetHeadingCounts(applied.length, actionable.length)" in js
 
 # --- Fix countdown -------------------------------------------------------
 

@@ -95,10 +95,14 @@
       <button id="batch-scan" class="secondary">🔍 Scan &amp; fix Plex folder</button>
     </div>
     <p id="batch-msg" class="hint" role="status"></p>
-    <h3>Fixed <span id="batch-applied-count" class="count"></span></h3>
-    <ul class="clean" id="batch-applied-list"></ul>
-    <h3>Needs approval <span id="batch-problems-count" class="count"></span></h3>
+    <div id="batch-summary"></div>
+    <h3>Needs your approval <span id="batch-problems-count" class="count"></span></h3>
     <ul class="clean" id="batch-problems-list"></ul>
+    <h3 id="batch-failed-heading" class="hidden">Couldn't fix <span id="batch-failed-count" class="count"></span></h3>
+    <ul class="clean" id="batch-failed-list"></ul>
+    <h3>Fixed <span id="batch-applied-count" class="count"></span></h3>
+    <button id="batch-applied-toggle" class="secondary hidden" type="button">Show fixed details</button>
+    <ul class="clean hidden" id="batch-applied-list"></ul>
     <h3>Author splits</h3>
     <ul class="clean" id="batch-splits-list"></ul>
     <h3>Series</h3>

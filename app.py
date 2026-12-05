@@ -2793,7 +2793,8 @@ def _batch_scan_default_state() -> dict:
         "progress_fix_total": 0, "progress_fix_remaining": 0,
         "output_dir": "", "plex_configured": False,
         "scanned": 0, "already_fine": 0,
-        "applied": [], "problems": [], "author_splits": [],
+        "applied": [], "problems": [], "summary": None,
+        "author_splits": [],
         "author_split_note": "", "series_list": [], "error": None,
     }
 
@@ -2828,7 +2829,10 @@ def _save_batch_scan_state(state: dict) -> None:
 def _get_batch_scan_state() -> dict:
     """The current/last scan state; a state left "running" with no
     scan thread alive in this process means the server restarted
-    mid-scan — report it failed rather than spinning forever."""
+    mid-scan — report it failed rather than spinning forever. A
+    finished state saved before the summary existed gets one
+    derived from its persisted lists, so the tab restores the
+    same summary after a refresh."""
     with _batch_scan_lock:
         state = _load_batch_scan_state()
         if state.get("status") == "running" and not _batch_scan_active:
@@ -2837,6 +2841,12 @@ def _get_batch_scan_state() -> dict:
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "error": "Scan interrupted — it did not finish.",
             })
+            _save_batch_scan_state(state)
+        elif state.get("status") == "done" and not state.get("summary"):
+            state["summary"] = batch_mod.summarize_results(
+                state.get("applied") or [], state.get("problems") or [],
+                state.get("already_fine") or 0,
+                scanned=state.get("scanned") or 0)
             _save_batch_scan_state(state)
         return state
 
@@ -2920,6 +2930,11 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
                                .strip())
         with _batch_scan_lock:
             state = _load_batch_scan_state()
+            summary = result.get("summary") or \
+                batch_mod.summarize_results(
+                    result["applied"], result["problems"],
+                    result["already_fine"],
+                    scanned=result["scanned"])
             state.update({
                 "status": "done", "stage": None,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -2935,6 +2950,7 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
                 "already_fine": result["already_fine"],
                 "applied": result["applied"],
                 "problems": result["problems"],
+                "summary": summary,
                 "author_splits": result["author_splits"],
                 "author_split_note": result["author_split_note"],
                 "series_list": result["series_list"],

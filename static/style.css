@@ -44,6 +44,16 @@ button.secondary { background: var(--card2); color: var(--text); border: 1px sol
 button.danger { background: #5a2320; color: #ffb4ae; border: 1px solid #7a2e29; }
 button:disabled { opacity: .5; cursor: default; }
 button.copied { background: var(--ok); }
+/* Batch approval: the one action on the results page. The
+   Approve button is the only solid-green button anywhere, so
+   it is unmistakable; Skip is quiet beside it. Both are big,
+   side by side at the top of the approval card, above any
+   detail. Nothing else in the results asks for a tap. */
+.approval-card { border: 1px solid var(--ok); }
+.approval-actions { display: flex; gap: 8px; margin: 8px 0; }
+.approval-actions button { flex: 1 1 0; min-height: 52px; font-size: 17px; }
+button.approve-btn { background: var(--ok); color: #0c1f12; font-weight: 700; }
+button.skip-btn { background: var(--card2); color: var(--muted); border: 1px solid var(--border); }
 /* Inline button spinner (pure CSS): a small ring that spins while
    background work runs, so a tap always shows it registered. */
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
