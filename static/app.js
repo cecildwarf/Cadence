@@ -878,6 +878,10 @@
         + "<div class='banner warn'><strong>Health check:</strong><ul>"
         + ((h.diagnoses || ["No details in this report."]).map((d) => "<li>" + esc(d) + "</li>").join("")) + "</ul></div>"
         + healthTable(h)
+        + "<div class='listen'><audio controls preload='metadata' src='/api/review/" + encodeURIComponent(j.id) + "/audio'></audio>"
+        + "<div class='row'><button class='secondary' data-hear-start='1' disabled>▶ Hear the start</button>"
+        + "<button class='secondary' data-hear-end='1' disabled>▶ Hear the end</button></div>"
+        + "<div class='meta-line listen-err hidden'>Couldn't load audio.</div></div>"
         + "<div class='row'><button data-approve='1'>✓ Approve</button>"
         + "<button class='danger' data-reject='1'>🗑 Reject</button>"
         + "<button class='secondary' data-rerun='1'>↻ Re-run</button></div>";
@@ -888,6 +892,13 @@
         if (rdata && rdata.ok) { $("review-msg").textContent = "✓ Re-run: " + (rdata.health.verdict || "?").toUpperCase() + " — still held."; loadReview(); loadHealth(); }
         else $("review-msg").textContent = "✕ Re-run failed: " + ((rdata && rdata.error) || "unknown error");
       });
+      const audioEl = li.querySelector("audio");
+      const startBtn = li.querySelector("[data-hear-start]");
+      const endBtn = li.querySelector("[data-hear-end]");
+      audioEl.addEventListener("loadedmetadata", () => { startBtn.disabled = false; endBtn.disabled = false; });
+      audioEl.addEventListener("error", () => { li.querySelector(".listen-err").classList.remove("hidden"); });
+      startBtn.addEventListener("click", () => { audioEl.currentTime = 0; audioEl.play(); });
+      endBtn.addEventListener("click", () => { audioEl.currentTime = Math.max(0, (audioEl.duration || 0) - 30); audioEl.play(); });
       list.appendChild(li);
     });
   }

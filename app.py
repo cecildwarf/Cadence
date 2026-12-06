@@ -3112,6 +3112,33 @@ def batch_update_approve_api():
     return jsonify({"ok": True, "applied": applied, "skipped": skipped})
 
 
+@app.route("/api/review/<job_id>/audio")
+def review_audio_api(job_id):
+    """Stream a held book's audio so the reviewer can hear its
+    beginning and end before approving or rejecting it. Only for a
+    job held for health review; the file must sit inside the Review
+    folder. Range requests work (conditional=True) so a phone
+    browser can seek and read the duration."""
+    safe_id = "".join(c for c in job_id if c.isalnum() or c in "-_")
+    job = load_job(safe_id) if safe_id else None
+    if job is None:
+        return jsonify({"ok": False, "error": f"Job {job_id} not found"}), 404
+    if job.get("status") != "needs_health_review":
+        return jsonify({"ok": False,
+                        "error": f"Job is {job.get('status')} — only a held "
+                                 f"job has audio to listen to."}), 404
+    review_path = job.get("review_path") or ""
+    if not review_path or not _is_inside(_review_dir(), review_path):
+        return jsonify({"ok": False,
+                        "error": "Refusing: held file is not inside the "
+                                 "Review folder."}), 403
+    if not os.path.isfile(review_path):
+        return jsonify({"ok": False,
+                        "error": f"Held file is gone: {review_path}. "
+                                 f"Re-process the book from its original source folder."}), 404
+    return send_file(review_path, mimetype="audio/mp4", conditional=True)
+
+
 @app.route("/api/jobs/<job_id>/health")
 def job_health_api(job_id):
     job = load_job(job_id)
