@@ -217,6 +217,8 @@ def test_direct_place_prefixes_title_when_rewriting(
     assert os.path.exists(dest)
     assert build_mod.probe_format_tags(dest).get("title") == \
         "[7] The Tagged Book"
+    assert build_mod.probe_format_tags(dest).get("album") == \
+        "[7] The Tagged Book"
 
 
 def test_direct_place_held_when_health_fails(client, monkeypatch):

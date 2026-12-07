@@ -29,7 +29,7 @@ import cadence_logging as flog
 
 
 def _make_m4b(path, title, author, year="", seconds=4, chapters=None,
-              artist_sort="auto", genre="", album_sort=None):
+              artist_sort="auto", genre="", album_sort=None, album=None):
     """Tone .m4b with real tags (+ chapters when given).
 
     artist_sort: "auto" (default) writes the correct Album Artist
@@ -37,8 +37,9 @@ def _make_m4b(path, title, author, year="", seconds=4, chapters=None,
     test wants a wrong/missing sort tag; an explicit string
     writes that; None writes no sort tag. genre writes a Genre
     tag when given. album_sort writes an ALBUMSORT tag when
-    given. (All sort atoms go through mutagen — ffmpeg cannot
-    write them.)
+    given. album writes an Album tag when given (None writes
+    none — the file then has no album tag at all). (All sort
+    atoms go through mutagen — ffmpeg cannot write them.)
     """
     from mutagen.mp4 import MP4
     path = str(path)
@@ -47,7 +48,8 @@ def _make_m4b(path, title, author, year="", seconds=4, chapters=None,
     build_mod.write_ffmetadata(
         chapters or [], meta_path,
         metadata={"title": title, "artist": author,
-                  "album_artist": author, "date": year})
+                  "album_artist": author, "date": year,
+                  "album": album})
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                     "-i", f"sine=frequency=440:duration={seconds}",
                     "-i", meta_path, "-map", "0:a",
@@ -178,7 +180,7 @@ def test_correct_book_already_fine(client, monkeypatch):
     book = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
         "2013 - Fyre [Septimus Heap 7]" / "Fyre (2013) [Septimus Heap 7].m4b"
     _make_m4b(book, "[7] Fyre", "Angie Sage", year="2013",
-              album_sort="Septimus Heap - 07")
+              album_sort="Septimus Heap - 07", album="[7] Fyre")
     data = _scan(c)
     assert data["scanned"] == 1
     assert data["applied"] == []
@@ -195,12 +197,14 @@ def test_small_title_fix_auto_applies(client, monkeypatch):
     before = _hash(book)
     data = _scan(c)
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["title", "albumsort"]
+    assert data["applied"][0]["applied"] == ["title", "album", "albumsort"]
     assert data["applied"][0]["new_title"] == "[2] Flyte"
+    assert data["applied"][0]["new_album"] == "[2] Flyte"
     assert data["applied"][0]["new_album_sort"] == "Septimus Heap - 02"
     assert data["problems"] == []
     assert _hash(book) != before  # the scan itself fixed it
     assert build_mod.probe_format_tags(str(book))["title"] == "[2] Flyte"
+    assert build_mod.probe_format_tags(str(book))["album"] == "[2] Flyte"
     assert build_mod.probe_format_tags(str(book))["sort_album"] == \
         "Septimus Heap - 02"
     # A second scan finds nothing left to do.
@@ -217,7 +221,7 @@ def test_small_folder_fix_auto_applies_and_leaves_folder(client, monkeypatch):
     _make_m4b(book, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["albumsort", "move"]
+    assert data["applied"][0]["applied"] == ["album", "albumsort", "move"]
     assert data["applied"][0]["new_album_sort"] == "Septimus Heap - 02"
     assert data["problems"] == []
     dest = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
@@ -253,7 +257,7 @@ def test_embedded_position_wins_over_folder_hint(client, monkeypatch):
     data = _scan(c)
     assert len(data["applied"]) == 1
     row = data["applied"][0]
-    assert row["applied"] == ["albumsort", "move"]
+    assert row["applied"] == ["album", "albumsort", "move"]
     assert row["series_position"] == "3"
     assert row["series_source"] == "embedded"
     assert row["new_album_sort"] == "Septimus Heap - 03"
@@ -274,7 +278,8 @@ def test_position_without_name_skips_folder_check(client, monkeypatch):
     _lookup_none(monkeypatch)
     book = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / "Fyre" / \
         "Fyre.m4b"
-    _make_m4b(book, "[7] Fyre", "Angie Sage", year="2013")
+    _make_m4b(book, "[7] Fyre", "Angie Sage", year="2013",
+              album="[7] Fyre")
     data = _scan(c)
     assert data["applied"] == []
     assert data["problems"] == []
@@ -289,7 +294,8 @@ def test_lookup_supplies_position_then_auto_applies(client, monkeypatch):
               chapters=_chapters())
     data = _scan(c)
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["title", "albumsort", "move"]
+    assert data["applied"][0]["applied"] == ["title", "album", "albumsort",
+                                             "move"]
     assert data["applied"][0]["series_source"] == "lookup"
     dest = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
         "2013 - Flyte [Septimus Heap 2]" / "Flyte.m4b"
@@ -360,10 +366,11 @@ def test_destination_exists_flagged_and_approve_overwrites(client, monkeypatch):
         "2013 - Flyte [Septimus Heap 2]" / "Flyte [Septimus Heap 2].m4b"
     _make_m4b(dest, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
-    # The already-placed book gets its missing ALBUMSORT as a
-    # small fix; the move itself still needs approval.
+    # The already-placed book gets its missing ALBUMSORT (and its
+    # bare album) as small fixes; the move itself still needs
+    # approval.
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["albumsort"]
+    assert data["applied"][0]["applied"] == ["album", "albumsort"]
     assert data["applied"][0]["new_album_sort"] == "Septimus Heap - 02"
     assert len(data["problems"]) == 1
     assert data["problems"][0]["reason"] == "Already in Plex"
@@ -371,7 +378,7 @@ def test_destination_exists_flagged_and_approve_overwrites(client, monkeypatch):
     assert book.is_file()  # the scan overwrote nothing
     done = _approve(c, data["problems"])
     assert len(done["applied"]) == 1
-    assert done["applied"][0]["applied"] == ["albumsort", "move"]
+    assert done["applied"][0]["applied"] == ["album", "albumsort", "move"]
     assert not book.exists()
     assert dest.is_file()
     assert build_mod.probe_format_tags(str(dest))["title"] == "[2] Flyte"
@@ -391,11 +398,11 @@ def test_destination_folder_occupied_flagged(client, monkeypatch):
         "2013 - Flyte [Septimus Heap 2]" / "Other.m4b"
     _make_m4b(occupant, "[9] Other", "", year="")
     data = _scan(c)
-    # The occupant gets its missing ALBUMSORT as a small fix
-    # (its "[9]" prefix is the authority for its position); the
-    # move itself still needs approval.
+    # The occupant gets its missing ALBUMSORT (and its bare
+    # album) as small fixes (its "[9]" prefix is the authority
+    # for its position); the move itself still needs approval.
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["albumsort"]
+    assert data["applied"][0]["applied"] == ["album", "albumsort"]
     assert data["applied"][0]["new_album_sort"] == "Septimus Heap - 09"
     assert len(data["problems"]) == 1
     assert "Destination folder already holds an audiobook" in \
@@ -742,7 +749,7 @@ def test_genre_no_categories_no_change(client, monkeypatch):
     _make_m4b(book, "Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["title", "albumsort"]
+    assert data["applied"][0]["applied"] == ["title", "album", "albumsort"]
     assert data["applied"][0]["new_genre"] is None
 
 
@@ -806,16 +813,19 @@ def test_series_list_groups_multi_author_series(client, monkeypatch):
     _make_m4b(out / "Dan Abnett" / "Horus Heresy" /
               "2013 - Horus Rising [Horus Heresy 1]" /
               "Horus Rising.m4b", "[1] Horus Rising", "Dan Abnett",
-              year="2013", album_sort="Horus Heresy - 01")
+              year="2013", album_sort="Horus Heresy - 01",
+              album="[1] Horus Rising")
     _make_m4b(out / "Dan Abnett" / "Horus Heresy" /
               "2013 - False Gods [Horus Heresy 2]" /
               "False Gods.m4b", "[2] False Gods", "Dan Abnett",
-              year="2013", album_sort="Horus Heresy - 02")
+              year="2013", album_sort="Horus Heresy - 02",
+              album="[2] False Gods")
     _make_m4b(out / "Graham McNeill" / "Horus Heresy" /
               "2013 - Galaxy in Flames [Horus Heresy 3]" /
               "Galaxy in Flames.m4b", "[3] Galaxy in Flames",
               "Graham McNeill", year="2013",
-              album_sort="Horus Heresy - 03")
+              album_sort="Horus Heresy - 03",
+              album="[3] Galaxy in Flames")
     data = _scan(c)
     assert data["applied"] == []  # already correct — list is the point
     assert len(data["series_list"]) == 1
@@ -853,11 +863,12 @@ def test_albumsort_auto_applies_for_series_book(client, monkeypatch):
     data = _scan(c)
     assert len(data["applied"]) == 1
     row = data["applied"][0]
-    assert row["applied"] == ["albumsort"]
+    assert row["applied"] == ["album", "albumsort"]
     assert row["current_album_sort"] == ""
     assert row["new_album_sort"] == "Septimus Heap - 02"
     tags = build_mod.probe_format_tags(str(book))
     assert tags["sort_album"] == "Septimus Heap - 02"
+    assert tags["album"] == "[2] Flyte"
     assert tags["grouping"] == "Septimus Heap, Book 2"
     assert tags["SERIES"] == "Septimus Heap"
     assert tags["SERIES-PART"] == "2"
@@ -870,7 +881,7 @@ def test_albumsort_already_correct_stays_fine(client, monkeypatch):
     book = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
         "2013 - Flyte [Septimus Heap 2]" / "Flyte (2013) [Septimus Heap 2].m4b"
     _make_m4b(book, "[2] Flyte", "Angie Sage", year="2013",
-              album_sort="Septimus Heap - 02")
+              album_sort="Septimus Heap - 02", album="[2] Flyte")
     data = _scan(c)
     assert data["applied"] == []
     assert data["problems"] == []
@@ -888,7 +899,7 @@ def test_albumsort_stale_unpadded_value_corrected(client, monkeypatch):
               album_sort="Septimus Heap - 2")
     data = _scan(c)
     assert len(data["applied"]) == 1
-    assert data["applied"][0]["applied"] == ["albumsort"]
+    assert data["applied"][0]["applied"] == ["album", "albumsort"]
     assert data["applied"][0]["current_album_sort"] == "Septimus Heap - 2"
     assert data["applied"][0]["new_album_sort"] == "Septimus Heap - 02"
     assert build_mod.probe_format_tags(str(book))["sort_album"] == \
@@ -944,6 +955,9 @@ def test_albumsort_preview_row_shows_padded_form(client, monkeypatch):
     assert row["current_album_sort"] == ""
     assert row["new_album_sort"] == "Septimus Heap - 02"
     assert "albumsort" in row["changes"]
+    assert row["current_album"] == ""
+    assert row["new_album"] == "[2] Flyte"
+    assert "album" in row["changes"]
 
 
 def test_approve_revalidates_changed_albumsort(client, monkeypatch):
@@ -969,6 +983,114 @@ def test_approve_revalidates_changed_albumsort(client, monkeypatch):
     assert done["skipped"][0]["reason"] == "Changed since scan."
     assert build_mod.probe_format_tags(str(first))["sort_album"] == \
         "Septimus Heap - 02"
+
+
+# --- Album mirror ----------------------------------------------------------
+
+def test_album_fix_proposed_when_title_prefixed_but_album_bare(
+        client, monkeypatch):
+    # The Flashback case: the track title already carries "[2]"
+    # but the album tag is bare, so Plex lists the book bare.
+    # The scan fixes just the album (title untouched) and a
+    # second scan finds nothing left to do.
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    book = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
+        "2013 - Flyte [Septimus Heap 2]" / "Flyte (2013) [Septimus Heap 2].m4b"
+    _make_m4b(book, "[2] Flyte", "Angie Sage", year="2013",
+              album_sort="Septimus Heap - 02", album="Flyte")
+    data = _scan(c)
+    assert len(data["applied"]) == 1
+    row = data["applied"][0]
+    assert row["applied"] == ["album"]
+    assert row["current_album"] == "Flyte"
+    assert row["new_album"] == "[2] Flyte"
+    assert row["new_title"] is None
+    tags = build_mod.probe_format_tags(str(book))
+    assert tags["title"] == "[2] Flyte"
+    assert tags["album"] == "[2] Flyte"
+    assert _scan(c)["applied"] == []
+
+
+def test_album_fix_applies_through_approve_when_flagged(
+        client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    out = tmp_path / "out"
+    mixed = out / "Angie Sage" / "Mixed"
+    first = mixed / "Flyte [Septimus Heap 2].m4b"
+    second = mixed / "Physik [Septimus Heap 3].m4b"
+    _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
+    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    data = _scan(c)
+    row = next(p for p in data["problems"]
+               if p["filename"] == "Flyte [Septimus Heap 2].m4b")
+    assert row["new_album"] == "[2] Flyte"
+    assert row["new_title"] is None
+    done = _approve(c, [row])
+    assert len(done["applied"]) == 1
+    assert done["applied"][0]["applied"] == ["album", "albumsort", "move"]
+    dest = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
+        "2013 - Flyte [Septimus Heap 2]" / "Flyte [Septimus Heap 2].m4b"
+    assert dest.is_file()
+    tags = build_mod.probe_format_tags(str(dest))
+    assert tags["title"] == "[2] Flyte"
+    assert tags["album"] == "[2] Flyte"
+    assert second.is_file()  # the other book is untouched
+
+
+def test_album_already_matching_stays_fine(client, monkeypatch):
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    book = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
+        "2013 - Flyte [Septimus Heap 2]" / "Flyte (2013) [Septimus Heap 2].m4b"
+    _make_m4b(book, "[2] Flyte", "Angie Sage", year="2013",
+              album_sort="Septimus Heap - 02", album="[2] Flyte")
+    data = _scan(c)
+    assert data["applied"] == []
+    assert data["problems"] == []
+    assert data["already_fine"] == 1
+
+
+def test_album_no_fix_without_series_position(client, monkeypatch):
+    # No series position, no album fix — a standalone book's
+    # album is left exactly as it is.
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    book = tmp_path / "out" / "Ann Author" / "The Tagged Book" / \
+        "The Tagged Book.m4b"
+    _make_m4b(book, "The Tagged Book", "Ann Author", year="2020",
+              album="The Tagged Book")
+    data = _scan(c)
+    assert data["applied"] == []
+    assert data["already_fine"] == 1
+    assert build_mod.probe_format_tags(str(book))["album"] == \
+        "The Tagged Book"
+
+
+def test_approve_revalidates_changed_album(client, monkeypatch):
+    from mutagen.mp4 import MP4
+    c, tmp_path = client
+    _lookup_none(monkeypatch)
+    out = tmp_path / "out"
+    mixed = out / "Angie Sage" / "Mixed"
+    first = mixed / "Flyte [Septimus Heap 2].m4b"
+    second = mixed / "Physik [Septimus Heap 3].m4b"
+    _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
+    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    data = _scan(c)
+    row = next(p for p in data["problems"]
+               if p["filename"] == "Flyte [Septimus Heap 2].m4b")
+    # Someone fixes the album by hand between scan and approve.
+    audio = MP4(str(first))
+    audio["©alb"] = ["[2] Flyte"]
+    audio.save()
+    done = _approve(c, [row])
+    assert done["applied"] == []
+    assert len(done["skipped"]) == 1
+    assert done["skipped"][0]["reason"] == "Changed since scan."
+    assert build_mod.probe_format_tags(str(first))["album"] == \
+        "[2] Flyte"
 
 
 # --- Tab wiring ------------------------------------------------------------

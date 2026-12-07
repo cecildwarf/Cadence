@@ -415,9 +415,11 @@ def rewrite_chapters(src: str, chapters: list[dict], dest: str,
     runs in seconds. The source's own tags are carried through, so
     the file keeps its title/author/cover. When ``series_position``
     is given, the title tag is written as "[N] Title" (see
-    series_title_tag) — the rewrite already touches the tags, so
-    the prefix rides along; a file that needs no rewrite is never
-    opened just for the prefix. When ``series_name`` is given too,
+    series_title_tag) — and the album tag mirrors it, so Plex
+    lists the book with its number instead of bare; the rewrite
+    already touches the tags, so the prefix rides along; a file
+    that needs no rewrite is never opened just for the prefix.
+    When ``series_name`` is given too,
     the series atoms (ALBUMSORT + companions, see series_atoms)
     are written via mutagen after the remux — ffmpeg drops them.
     With no series info the file's own sort/series atoms are
@@ -443,6 +445,7 @@ def rewrite_chapters(src: str, chapters: list[dict], dest: str,
     if series_position is not None:
         tags["title"] = series_title_tag(tags.get("title", ""),
                                          series_position)
+        tags["album"] = tags["title"]
     write_ffmetadata(chapters, tmp_meta, metadata=tags)
     cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error",
            "-i", src, "-i", tmp_meta,
@@ -579,6 +582,14 @@ def rewrite_title_tag(src: str, title: str, dest: str,
         raise BuildError(
             f"Title rewrite did not stick on {dest} (tag reads "
             f"{(got.get('title') or '')!r}, expected {title!r})")
+    if (got.get("album") or "").strip() != title:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Album rewrite did not stick on {dest} (tag reads "
+            f"{(got.get('album') or '')!r}, expected {title!r})")
     if artist is not None and \
             (got.get("album_artist") or "").strip() != artist:
         try:

@@ -159,6 +159,7 @@ def test_summarize_results_breakdown():
         {"applied": ["title", "albumsort"]},
         {"applied": ["author", "move"]},
         {"applied": ["genre", "title"]},
+        {"applied": ["album", "move"]},
     ]
     problems = [
         {"reason": "Folder holds 2 audiobooks", "can_approve": True},
@@ -178,8 +179,8 @@ def test_summarize_results_breakdown():
                                           scanned=11)
     assert summary == {
         "scanned": 11,
-        "fixed": {"total": 3, "title": 2, "author": 1,
-                  "albumsort": 1, "genre": 1, "move": 1},
+        "fixed": {"total": 4, "title": 2, "album": 1, "author": 1,
+                  "albumsort": 1, "genre": 1, "move": 2},
         "needs_approval": {"total": 4, "multi_file_folder": 2,
                            "destination_exists": 2,
                            "destination_occupied": 1, "other": 0},

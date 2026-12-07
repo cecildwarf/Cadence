@@ -282,8 +282,11 @@ def _tags(path: str) -> dict:
     (``sort_album_artist``, ffprobe's name for the ``soaa``
     atom — verified to round-trip via mutagen; ffmpeg's stream
     copy drops it), the ALBUMSORT tag (``sort_album``, ffprobe's
-    name for the ``soal`` atom — same mutagen story) and the
-    Genre tag. Missing tags are empty strings — never an exception."""
+    name for the ``soal`` atom — same mutagen story), the Album
+    tag (``album`` — Plex lists audiobooks as albums, so a bare
+    album shows up bare in Plex even when the track title
+    carries the [N] prefix) and the Genre tag. Missing tags are
+    empty strings — never an exception."""
     raw = build_mod.probe_format_tags(path)
     lower = {str(k).lower(): str(v) for k, v in raw.items()}
 
@@ -302,6 +305,7 @@ def _tags(path: str) -> dict:
         "artist_sort": get("sort_album_artist", "album_artist_sort",
                            "sort_albumartist"),
         "album_sort": get("sort_album", "album_sort"),
+        "album": get("album"),
         "genre": get("genre"),
     }
 
@@ -394,7 +398,8 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
     "series_position", "series_source", "changes": [...],
     "raw_author", "current_artist_sort", "new_artist" | None,
     "new_artist_sort" | None, "current_album_sort",
-    "new_album_sort" | None, "current_genre", "new_genre" |
+    "new_album_sort" | None, "current_album", "new_album" | None,
+    "current_genre", "new_genre" |
     None, "folder_file_count", "flag_reason", "needs_approval"}.
     "changes" is empty when the book is already fine; "flag_reason"
     is "" for a small fix that may auto-apply, and the reason it
@@ -439,11 +444,22 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
 
     changes: list[str] = []
     new_title = None
+    new_album = None
+    current_album = tags["album"]
     if position is not None:
         expected = build_mod.series_title_tag(bare, position)
         if expected != title_tag:
             new_title = expected
             changes.append("title")
+        # ALBUM: Plex lists audiobooks as albums, and the album
+        # name comes from the ALBUM tag — a bare album shows up
+        # bare in Plex even when the track title carries the [N]
+        # prefix. The album mirrors the expected (prefixed)
+        # title, same as on a fresh build. A book with no series
+        # position gets no album fix, same as no title fix.
+        if (current_album or "").strip() != expected:
+            new_album = expected
+            changes.append("album")
 
     # ALBUMSORT: a series book's sort value is "{series} - {NN}"
     # (position zero-padded, see build.series_sort_value) — a
@@ -549,6 +565,8 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
         "new_artist_sort": new_artist_sort,
         "current_album_sort": current_album_sort,
         "new_album_sort": new_album_sort,
+        "current_album": current_album,
+        "new_album": new_album,
         "current_genre": tags["genre"],
         "new_genre": new_genre,
         "folder_file_count": folder_m4b_count,
@@ -626,11 +644,14 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
     The file must still exist, still be inside the completed
     folder, and its current title tag and folder must still match
     what the scan saw — otherwise the row is skipped ("Changed
-    since scan.") and nothing is written. A title fix is a
-    stream-copy retag to a staging file, then move_file() to the
-    final path (the new folder when a move was proposed, else the
-    file's own path); a move-only row is just move_file(). A move
-    refuses when the destination already exists, unless
+    since scan.") and nothing is written. The same re-validation
+    covers the album, genre and ALBUMSORT values the scan saw. A
+    title fix is a stream-copy retag to a staging file, then
+    move_file() to the final path (the new folder when a move was
+    proposed, else the file's own path); a move-only row is just
+    move_file(). An album-only fix retags with the current
+    (already prefixed) title, which is what writes the album
+    mirror. A move refuses when the destination already exists, unless
     ``allow_overwrite`` is set — that is only ever set by the
     approve path, i.e. after his explicit approval. A move never
     deletes folders — an emptied old folder stays in place.
@@ -671,7 +692,12 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
             (row.get("current_album_sort") or "") != tags["album_sort"]:
         return {"path": path, "ok": False,
                 "reason": "Changed since scan."}
+    if "current_album" in row and \
+            (row.get("current_album") or "") != tags["album"]:
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
     new_title = row.get("new_title") or None
+    new_album = row.get("new_album") or None
     new_artist = row.get("new_artist") or None
     new_artist_sort = row.get("new_artist_sort") or None
     new_genre = row.get("new_genre") or None
@@ -689,7 +715,8 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
         retag_title = (new_title
                        if new_title and new_title != current_title
                        else None)
-        needs_retag = (retag_title is not None or new_artist is not None
+        needs_retag = (retag_title is not None or new_album is not None
+                       or new_artist is not None
                        or new_artist_sort is not None
                        or new_genre is not None
                        or new_album_sort is not None)
@@ -724,6 +751,8 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
                 os.remove(path)
             if retag_title is not None:
                 applied.append("title")
+            if new_album is not None:
+                applied.append("album")
             if new_artist is not None or new_artist_sort is not None:
                 applied.append("author")
             if new_genre is not None:
@@ -775,15 +804,16 @@ def summarize_results(applied: list[dict], problems: list[dict],
                       already_fine: int, scanned: int = 0) -> dict:
     """Counts-only summary of a finished scan, derived from the
     same lists the tab renders: {"scanned", "fixed": {"total",
-    "title", "author", "albumsort", "genre", "move"} (each kind
-    counted once per book it was applied to), "needs_approval":
+    "title", "album", "author", "albumsort", "genre", "move"}
+    (each kind counted once per book it was applied to),
+    "needs_approval":
     {"total", "multi_file_folder", "destination_exists",
     "destination_occupied", "other"} (a problem with several
     reasons counts once in each kind it carries), "failed"
     (flagged, non-actionable problems), "already_fine"}. No
     per-book detail — the summary is what the tab shows first."""
-    fixed = {"total": len(applied), "title": 0, "author": 0,
-             "albumsort": 0, "genre": 0, "move": 0}
+    fixed = {"total": len(applied), "title": 0, "album": 0,
+             "author": 0, "albumsort": 0, "genre": 0, "move": 0}
     for row in applied:
         for kind in row.get("applied") or []:
             if kind in fixed:

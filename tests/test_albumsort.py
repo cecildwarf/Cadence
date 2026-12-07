@@ -214,10 +214,52 @@ def test_rewrite_chapters_writes_series_atoms(tmp_path):
         series_name="Septimus Heap")
     tags = build_mod.probe_format_tags(str(dest))
     assert tags.get("title") == "[7] The Tagged Book"
+    assert tags.get("album") == "[7] The Tagged Book"
     assert tags.get("sort_album") == "Septimus Heap - 07"
     assert tags.get("grouping") == "Septimus Heap, Book 7"
     assert tags.get("SERIES") == "Septimus Heap"
     assert tags.get("SERIES-PART") == "7"
+
+
+def test_rewrite_chapters_mirrors_album_with_series_position(tmp_path):
+    # A bare album on the source is replaced by the prefixed
+    # title, same as the title tag itself.
+    from mutagen.mp4 import MP4
+    path = tmp_path / "book.m4b"
+    _tagged_m4b(str(path), "The Tagged Book")
+    audio = MP4(str(path))
+    audio["©alb"] = ["The Tagged Book"]
+    audio.save()
+    dest = tmp_path / "rewritten.m4b"
+    build_mod.rewrite_chapters(
+        str(path),
+        [{"title": "Prologue", "start_sec": 0, "length_sec": 2.0},
+         {"title": "Chapter One", "start_sec": 2.0, "length_sec": 2.0}],
+        str(dest), str(tmp_path), series_position="7",
+        series_name="Septimus Heap")
+    tags = build_mod.probe_format_tags(str(dest))
+    assert tags.get("title") == "[7] The Tagged Book"
+    assert tags.get("album") == "[7] The Tagged Book"
+
+
+def test_rewrite_chapters_keeps_original_album_without_series(tmp_path):
+    # No series info: the file's own album rides through the
+    # rewrite untouched, like its title.
+    from mutagen.mp4 import MP4
+    path = tmp_path / "book.m4b"
+    _tagged_m4b(str(path), "The Tagged Book")
+    audio = MP4(str(path))
+    audio["©alb"] = ["The Tagged Book"]
+    audio.save()
+    dest = tmp_path / "rewritten.m4b"
+    build_mod.rewrite_chapters(
+        str(path),
+        [{"title": "Prologue", "start_sec": 0, "length_sec": 2.0},
+         {"title": "Chapter One", "start_sec": 2.0, "length_sec": 2.0}],
+        str(dest), str(tmp_path))
+    tags = build_mod.probe_format_tags(str(dest))
+    assert tags.get("title") == "The Tagged Book"
+    assert tags.get("album") == "The Tagged Book"
 
 
 def test_rewrite_chapters_carries_over_existing_atoms(tmp_path):

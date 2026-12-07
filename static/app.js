@@ -1141,6 +1141,7 @@
     let fixedLine = "Fixed: " + (f.total || 0);
     const fparts = [];
     if (f.title) fparts.push(plural(f.title, "title got the [N] prefix", "titles got the [N] prefix"));
+    if (f.album) fparts.push(plural(f.album, "album got the [N] prefix", "albums got the [N] prefix"));
     if (f.author) fparts.push(plural(f.author, "author normalized", "authors normalized"));
     if (f.move) fparts.push(plural(f.move, "folder corrected", "folders corrected"));
     if (f.albumsort) fparts.push(plural(f.albumsort, "sort field set", "sort fields set"));
@@ -1297,6 +1298,7 @@
   function batchChangesHtml(p) {
     let html = "";
     if (p.new_title) html += "<div class='meta-line'>Title: " + esc(p.current_title) + " → <strong>" + esc(p.new_title) + "</strong></div>";
+    if (p.new_album) html += "<div class='meta-line'>Album: " + esc(p.current_album || "(none)") + " → <strong>" + esc(p.new_album) + "</strong></div>";
     if (p.new_album_sort) html += "<div class='meta-line'>Album sort: " + esc(p.current_album_sort || "(none)") + " → <strong>" + esc(p.new_album_sort) + "</strong></div>";
     if (p.new_artist || p.new_artist_sort) {
       html += "<div class='meta-line'>Author: " + esc(p.raw_author || p.author || "(none)") + " → <strong>" + esc(p.new_artist || p.raw_author || p.author || "(none)") + "</strong>";
