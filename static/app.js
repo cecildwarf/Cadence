@@ -1267,7 +1267,20 @@
           msg.textContent = "✕ Approve failed: " + reason;
         }
       });
-      li.querySelector("[data-deny]").addEventListener("click", () => {
+      li.querySelector("[data-deny]").addEventListener("click", async () => {
+        // Persist the skip first: a client-only removal came
+        // back on the next tab open, because the saved state
+        // still held the row. On failure the card stays put.
+        let rdata = null;
+        try {
+          ({ data: rdata } = await api("/api/batch-update/skip", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [p] }) }));
+        } catch (e) {
+          rdata = { ok: false, error: (e && e.message) || "unknown error" };
+        }
+        if (!rdata || !rdata.ok) {
+          msg.textContent = "✕ Skip failed: " + ((rdata && rdata.error) || "unknown error");
+          return;
+        }
         batchActionableCount = Math.max(0, batchActionableCount - 1);
         batchSetHeadingCounts(batchAppliedCount, batchActionableCount);
         const idx = batchProblems.indexOf(p);
