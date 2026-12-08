@@ -330,6 +330,65 @@ def _count_m4b(folder: str) -> int:
                and os.path.splitext(n)[1].lower() == ".m4b")
 
 
+def _folder_reason(live_count: int) -> str:
+    """Safety-flag wording for the multi-file gate: how many
+    OTHER audiobooks share this book's folder, naming the unit
+    (.m4b — other file types in the folder do not count). The
+    flag is about this book needing a yes before it moves out,
+    not a plan to do anything to the folder. A folder down to
+    one book says so plainly."""
+    if live_count <= 1:
+        return ("Folder holds 1 audiobook (.m4b) — the others have "
+                "moved out since the scan")
+    others = live_count - 1
+    return (f"Shares a folder with {others} other "
+            f"audiobook{'s' if others != 1 else ''} (.m4b) — "
+            f"moving this book needs your yes")
+
+
+def _refresh_folder_segment(reason: str, live_count: int) -> str:
+    """Replace the multi-file segment of a joined reason
+    (" · "-separated) with the live count; the other segments
+    (Already in Plex, ...) are kept exactly as scanned."""
+    parts = reason.split(" · ")
+    for i, part in enumerate(parts):
+        if "multi_file_folder" in problem_reason_kinds(part):
+            parts[i] = _folder_reason(live_count)
+            break
+    return " · ".join(parts)
+
+
+def refresh_problem_folder_counts(problems: list[dict]) -> None:
+    """Recount the .m4b files in each actionable problem's folder
+    RIGHT NOW and rewrite the multi-file count in its served
+    reason (cached by folder — many problems share one). The
+    persisted scan record is never touched: callers refresh the
+    copy served from the status endpoint, so the scan-time truth
+    stays on disk and the card shows today's count. A folder
+    that no longer holds the file (or any .m4b) keeps its
+    scan-time reason — approve re-validates the file anyway."""
+    cache: dict[str, int] = {}
+    for problem in problems or []:
+        if not problem.get("can_approve"):
+            continue
+        reason = (problem.get("reason")
+                  or problem.get("flag_reason") or "")
+        if "multi_file_folder" not in problem_reason_kinds(reason):
+            continue
+        folder = os.path.dirname(problem.get("path") or "")
+        if not folder:
+            continue
+        if folder not in cache:
+            cache[folder] = _count_m4b(folder)
+        live = cache[folder]
+        if live < 1:
+            continue
+        refreshed = _refresh_folder_segment(reason, live)
+        problem["reason"] = refreshed
+        problem["flag_reason"] = refreshed
+        problem["folder_file_count"] = live
+
+
 def resolve_series(path: str, output_dir: str, tags: dict,
                    duration: float, lookup_fn=None) -> dict:
     """(series name, position, source, year, author) for one book.
@@ -534,8 +593,7 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
     # leave two books in one folder — both wait for approval too.
     reasons: list[str] = []
     if changes and folder_m4b_count > 1:
-        reasons.append(
-            f"Folder holds {folder_m4b_count} audiobooks")
+        reasons.append(_folder_reason(folder_m4b_count))
     if destination is not None and os.path.exists(destination):
         reasons.append("Already in Plex")
     elif destination is not None and _count_m4b(
@@ -785,13 +843,15 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
 def problem_reason_kinds(reason: str) -> list[str]:
     """The reason kinds inside a needs-approval problem's reason
     string (several can be joined with " · "): "multi_file_folder"
-    (Folder holds N audiobooks), "destination_exists"
+    ("Shares a folder with N other audiobooks (.m4b)" — or the
+    older "Folder holds N audiobooks", still matched for states
+    saved before the reword), "destination_exists"
     (Already in Plex), "destination_occupied" (Destination folder
     already holds an audiobook). Anything else is "other". A
     failed apply or unreadable file carries no reason kind —
     those are flags, not approvals."""
     kinds: list[str] = []
-    if "Folder holds" in reason:
+    if "Folder holds" in reason or "Shares a folder with" in reason:
         kinds.append("multi_file_folder")
     if "Already in Plex" in reason:
         kinds.append("destination_exists")
@@ -827,7 +887,10 @@ def summarize_results(applied: list[dict], problems: list[dict],
             failed += 1
             continue
         needs["total"] += 1
-        kinds = problem_reason_kinds(
+        # Stable kinds from the scan when the problem carries
+        # them; old states (saved before reason_kinds) fall back
+        # to matching the reason text.
+        kinds = problem.get("reason_kinds") or problem_reason_kinds(
             problem.get("reason") or problem.get("flag_reason") or "")
         if not kinds:
             kinds = ["other"]
@@ -903,6 +966,7 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             "flag_reason": item["reason"],
             "reason": item["reason"], "can_approve": False,
             "failed": True,
+            "reason_kinds": problem_reason_kinds(item["reason"]),
         })
     if counts_fn is not None:
         # Collection is done: already_fine is known now, before
@@ -914,7 +978,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
         if proposal["needs_approval"]:
             problems.append({**proposal,
                              "reason": proposal["flag_reason"],
-                             "can_approve": True})
+                             "can_approve": True,
+                             "reason_kinds": problem_reason_kinds(
+                                 proposal["flag_reason"])})
             if progress_fn is not None:
                 progress_fn(collected["scanned"],
                             collected["scanned"], "applying")
@@ -933,7 +999,9 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             # offered for it. "failed" marks it distinctly from
             # the needs-approval problems.
             problems.append({**proposal, "reason": result["reason"],
-                             "can_approve": False, "failed": True})
+                             "can_approve": False, "failed": True,
+                             "reason_kinds": problem_reason_kinds(
+                                 result["reason"])})
         # A fixable proposal has been processed either way —
         # applied OK or failed (now a problem) — so one fewer
         # file is left to fix.

@@ -144,6 +144,16 @@ def test_problem_reason_kinds():
     assert batch_mod.problem_reason_kinds(
         "Folder holds 2 audiobooks") == ["multi_file_folder"]
     assert batch_mod.problem_reason_kinds(
+        "Shares a folder with 5 other audiobooks (.m4b) — "
+        "moving this book needs your yes") == ["multi_file_folder"]
+    assert batch_mod.problem_reason_kinds(
+        "Shares a folder with 1 other audiobook (.m4b) — "
+        "moving this book needs your yes · Already in Plex") == \
+        ["multi_file_folder", "destination_exists"]
+    assert batch_mod.problem_reason_kinds(
+        "Folder holds 1 audiobook (.m4b) — the others have "
+        "moved out since the scan") == ["multi_file_folder"]
+    assert batch_mod.problem_reason_kinds(
         "Already in Plex") == ["destination_exists"]
     assert batch_mod.problem_reason_kinds(
         "Destination folder already holds an audiobook") == \

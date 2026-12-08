@@ -1033,6 +1033,7 @@
   let batchActionableCount = 0;
   let batchAppliedCount = 0;
   let batchAppliedDetailsOpen = false;
+  let batchLastData = null;
   function batchScanBtnScanning(text) {
     const btn = $("batch-scan");
     btn.disabled = true;
@@ -1129,6 +1130,25 @@
     }
     // idle (never scanned): leave the empty sections alone.
   }
+  function batchProblemKinds(p) {
+    // Stable kinds from the scan when the problem carries them;
+    // states saved before reason_kinds fall back to matching the
+    // reason text — the same kinds as the server's
+    // problem_reason_kinds.
+    if (Array.isArray(p.reason_kinds) && p.reason_kinds.length) return p.reason_kinds;
+    const kinds = [], reason = p.reason || "";
+    if (reason.includes("Folder holds") || reason.includes("Shares a folder with")) kinds.push("multi_file_folder");
+    if (reason.includes("Already in Plex")) kinds.push("destination_exists");
+    if (reason.includes("Destination folder already holds an audiobook")) kinds.push("destination_occupied");
+    return kinds.length ? kinds : ["other"];
+  }
+  function batchRenderSummary() {
+    // Re-render the summary from the stored scan-time record
+    // plus the live problems list, so the needs line agrees with
+    // the heading after an approve or a skip.
+    if (!batchLastData || !batchLastData.summary) return;
+    $("batch-summary").innerHTML = batchSummaryHtml(batchLastData);
+  }
   function batchSummaryHtml(data) {
     // Counts-only summary, rendered from the persisted summary
     // (computed server-side from the same lists). No per-book
@@ -1148,12 +1168,26 @@
     if (f.genre) fparts.push(plural(f.genre, "genre tag set", "genre tags set"));
     if (fparts.length) fixedLine += " — " + fparts.join(", ");
     lines.push("<div class='meta-line'>" + esc(fixedLine) + "</div>");
-    let needLine = "Needs your approval: " + (n.total || 0);
+    // Live needs: the scan-time total stays in the summary, but
+    // the remaining count and the kind breakdown come from the
+    // live problems list, so the heading and the summary agree
+    // after every approve or skip. A problem with several
+    // reasons counts once in each kind, as at scan time.
+    const liveNeeds = batchProblems.filter((p) => p.can_approve);
+    const liveKinds = { multi_file_folder: 0, destination_exists: 0,
+                        destination_occupied: 0, other: 0 };
+    liveNeeds.forEach((p) => {
+      batchProblemKinds(p).forEach((k) => {
+        if (k in liveKinds) liveKinds[k] += 1;
+      });
+    });
+    let needLine = "Needs your approval: " + liveNeeds.length;
+    if (n.total) needLine += " of " + n.total;
     const nparts = [];
-    if (n.multi_file_folder) nparts.push(plural(n.multi_file_folder, "multi-file folder", "multi-file folders"));
-    if (n.destination_exists) nparts.push(plural(n.destination_exists, "destination already exists", "destinations already exist"));
-    if (n.destination_occupied) nparts.push(plural(n.destination_occupied, "destination folder occupied", "destination folders occupied"));
-    if (n.other) nparts.push(plural(n.other, "other", "other"));
+    if (liveKinds.multi_file_folder) nparts.push(plural(liveKinds.multi_file_folder, "multi-file folder", "multi-file folders"));
+    if (liveKinds.destination_exists) nparts.push(plural(liveKinds.destination_exists, "destination already exists", "destinations already exist"));
+    if (liveKinds.destination_occupied) nparts.push(plural(liveKinds.destination_occupied, "destination folder occupied", "destination folders occupied"));
+    if (liveKinds.other) nparts.push(plural(liveKinds.other, "other", "other"));
     if (nparts.length) needLine += " — " + nparts.join(", ");
     lines.push("<div class='meta-line'>" + esc(needLine) + "</div>");
     if (s.failed) lines.push("<div class='meta-line'>Couldn't fix: " + s.failed + " — left as they were.</div>");
@@ -1174,6 +1208,7 @@
     const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
     const failedHeading = $("batch-failed-heading"), failedList = $("batch-failed-list");
     const applied = data.applied || [], problems = data.problems || [];
+    batchLastData = data;
     batchProblems = problems;
     batchSeriesList = data.series_list || [];
     batchPlexConfigured = !!data.plex_configured;
@@ -1183,7 +1218,7 @@
     batchAppliedCount = applied.length;
     batchSetHeadingCounts(applied.length, actionable.length);
     msg.textContent = "";
-    $("batch-summary").innerHTML = batchSummaryHtml(data);
+    batchRenderSummary();
     // Fixed: collapsed detail only, behind the toggle.
     $("batch-applied-toggle").classList.toggle("hidden", !applied.length);
     batchSetAppliedDetails(false);
@@ -1202,23 +1237,27 @@
     // the two big buttons right there, above any detail.
     problemsList.innerHTML = "";
     if (!actionable.length) problemsList.innerHTML = "<li class='jobrow'>Nothing needs your approval.</li>";
-    problems.forEach((p, i) => {
+    problems.forEach((p) => {
       if (!p.can_approve) return;
       const li = document.createElement("li");
       li.className = "jobrow approval-card";
       li.innerHTML = "<span class='filename'>" + esc(p.title) + "</span>"
         + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
         + "<div class='banner warn'><strong>Why:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
+        + "<div class='meta-line'>Approve moves and retags only this book. The other books in this folder stay where they are.</div>"
         + "<div class='row approval-actions'><button class='approve-btn' data-approve='1'>✓ Approve fix</button>"
         + "<button class='skip-btn' data-deny='1'>✕ Skip</button></div>"
         + batchChangesHtml(p);
       li.querySelector("[data-approve]").addEventListener("click", async (ev) => {
         const abtn = ev.currentTarget;
         abtn.disabled = true; abtn.textContent = "Applying…";
-        const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [batchProblems[i]] }) });
+        const { data: rdata } = await api("/api/batch-update/approve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ rows: [p] }) });
         if (rdata && rdata.ok && (rdata.applied || []).length) {
           batchActionableCount = Math.max(0, batchActionableCount - 1);
           batchSetHeadingCounts(batchAppliedCount, batchActionableCount);
+          const idx = batchProblems.indexOf(p);
+          if (idx !== -1) batchProblems.splice(idx, 1);
+          batchRenderSummary();
           li.innerHTML = "<span class='filename'>✓ " + esc(p.title) + "</span>"
             + "<div class='meta-line'>Approved and applied.</div>" + batchChangesHtml(p);
         } else {
@@ -1231,6 +1270,9 @@
       li.querySelector("[data-deny]").addEventListener("click", () => {
         batchActionableCount = Math.max(0, batchActionableCount - 1);
         batchSetHeadingCounts(batchAppliedCount, batchActionableCount);
+        const idx = batchProblems.indexOf(p);
+        if (idx !== -1) batchProblems.splice(idx, 1);
+        batchRenderSummary();
         li.remove();
       });
       problemsList.appendChild(li);

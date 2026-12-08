@@ -326,7 +326,8 @@ def test_mixed_library_reports_all_three_buckets(client, monkeypatch):
     assert len(data["applied"]) == 1
     assert data["already_fine"] == 1
     assert len(data["problems"]) == 2
-    assert all("2 audiobooks" in p["reason"] for p in data["problems"])
+    assert all("Shares a folder with 1 other audiobook (.m4b)"
+               in p["reason"] for p in data["problems"])
     assert all(p["can_approve"] for p in data["problems"])
 
 
@@ -344,7 +345,8 @@ def test_multi_file_folder_flagged_not_applied(client, monkeypatch):
     data = _scan(c)
     assert data["applied"] == []
     assert len(data["problems"]) == 2
-    assert all("2 audiobooks" in p["reason"] for p in data["problems"])
+    assert all("Shares a folder with 1 other audiobook (.m4b)"
+               in p["reason"] for p in data["problems"])
     assert all(p["can_approve"] for p in data["problems"])
     # Nothing moved or retagged by the scan itself.
     assert first.is_file() and second.is_file()

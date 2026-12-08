@@ -2848,6 +2848,13 @@ def _get_batch_scan_state() -> dict:
                 state.get("already_fine") or 0,
                 scanned=state.get("scanned") or 0)
             _save_batch_scan_state(state)
+        # Live folder counts, served only: the multi-file reason
+        # is a scan-time snapshot, so recount each actionable
+        # problem's folder now — the card shows how many .m4b
+        # files share it today, not on scan day. The persisted
+        # record is never rewritten here; this mutates the copy
+        # loaded from disk, and nothing below saves it back.
+        batch_mod.refresh_problem_folder_counts(state.get("problems"))
         return state
 
 
