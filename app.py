@@ -2858,6 +2858,113 @@ def _get_batch_scan_state() -> dict:
         return state
 
 
+def _batch_scan_apply_resolutions(state, rows_to_remove,
+                                  applied_entries) -> None:
+    """Drop resolved rows from a loaded scan state's problems and
+    (for approvals) append the applied entries, bumping the
+    persisted summary's fixed counts. Caller holds
+    _batch_scan_lock and saves the state afterwards. Applied
+    entries are deduped by final path — re-approving a row that
+    is already fixed (see already_applied_kinds) reports success
+    but must not credit Fixed twice. The summary's
+    needs_approval total is the scan-time anchor ("15 of 39")
+    and is never rewritten; already_fine is untouched too."""
+    paths = {r.get("path") for r in (rows_to_remove or [])
+             if isinstance(r, dict) and r.get("path")}
+    if paths:
+        state["problems"] = [
+            p for p in (state.get("problems") or [])
+            if (p.get("path") or "") not in paths]
+    if applied_entries:
+        seen = {e.get("path") for e in (state.get("applied") or [])
+                if isinstance(e, dict) and e.get("path")}
+        fresh = []
+        for entry in applied_entries:
+            entry_path = (entry.get("path")
+                          if isinstance(entry, dict) else "")
+            if entry_path and entry_path in seen:
+                continue
+            fresh.append(entry)
+        state.setdefault("applied", []).extend(fresh)
+        summary = state.get("summary")
+        if isinstance(summary, dict):
+            fixed = summary.get("fixed")
+            if isinstance(fixed, dict):
+                fixed["total"] = len(state["applied"])
+                for entry in fresh:
+                    for kind in entry.get("applied") or []:
+                        if kind in fixed:
+                            fixed[kind] += 1
+
+
+def _batch_scan_resolve(rows_to_remove, applied_entries) -> None:
+    """Persist an approve/skip resolution: drop the resolved rows
+    from the persisted problems and (for approvals) append the
+    applied entries, bumping the persisted summary's fixed
+    counts. Without this, approving or skipping only changed
+    the page's in-memory list — the next tab open reloaded the
+    saved state and every resolved card came back. Only a
+    finished ("done") state is touched; anything else (no scan,
+    running, failed) is left alone. The summary's
+    needs_approval total is the scan-time anchor ("15 of 39")
+    and is never rewritten — the frontend's needs line reads
+    the live remaining from the problems list. already_fine is
+    untouched too."""
+    paths = {r.get("path") for r in (rows_to_remove or [])
+             if isinstance(r, dict) and r.get("path")}
+    if not paths and not applied_entries:
+        return
+    with _batch_scan_lock:
+        state = _load_batch_scan_state()
+        if state.get("status") != "done":
+            return
+        _batch_scan_apply_resolutions(state, rows_to_remove,
+                                      applied_entries)
+        _save_batch_scan_state(state)
+
+
+def _batch_scan_migrate_once() -> None:
+    """One-time reconciliation for scan states saved before
+    approve/skip resolutions were persisted: a card the user
+    already approved in-session (file moved + retagged, card
+    still saved) would come back once and then fail Approve
+    ("File is gone.") — reconcile it on the first status read
+    instead. Acquires _batch_scan_lock itself; it is only called
+    from the status route, before _get_batch_scan_state(), which
+    takes the lock separately — never call it while the lock is
+    already held. The marker is set even when nothing was
+    resolved, so it never re-runs; a fresh scan sets the marker
+    at completion (its problems are current by definition)."""
+    with _batch_scan_lock:
+        state = _load_batch_scan_state()
+        if state.get("status") != "done":
+            return
+        if state.get("resolutions_persisted"):
+            return
+        output_dir = (SETTINGS.get("output_dir") or "").strip()
+        resolved_rows, resolved_entries = [], []
+        if output_dir and os.path.isdir(output_dir):
+            for problem in state.get("problems") or []:
+                if not isinstance(problem, dict):
+                    continue
+                kinds = batch_mod.already_applied_kinds(problem,
+                                                        output_dir)
+                if kinds is None:
+                    continue
+                final = (problem.get("destination")
+                         or problem.get("path") or "")
+                resolved_rows.append(problem)
+                resolved_entries.append({**problem, "applied": kinds,
+                                         "path": final})
+        # Inline here rather than calling _batch_scan_resolve:
+        # this function already holds the lock and that helper
+        # takes it itself (plain Lock — nesting would deadlock).
+        _batch_scan_apply_resolutions(state, resolved_rows,
+                                      resolved_entries)
+        state["resolutions_persisted"] = True
+        _save_batch_scan_state(state)
+
+
 def _batch_scan_save_progress(scanned=None, total=None, stage=None,
                               applied=None, problems=None,
                               already_fine=None, fix_total=None,
@@ -2961,6 +3068,7 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
                 "author_splits": result["author_splits"],
                 "author_split_note": result["author_split_note"],
                 "series_list": result["series_list"],
+                "resolutions_persisted": True,
                 "error": None,
             })
             _save_batch_scan_state(state)
@@ -3039,7 +3147,10 @@ def batch_update_scan_api():
 def batch_update_status_api():
     """The current/last batch scan state (status, progress, full
     results) — what the tab polls while a scan runs and loads on
-    open so a refresh restores everything."""
+    open so a refresh restores everything. The one-time
+    migration runs first: a state saved before resolutions were
+    persisted may still list cards the user already approved."""
+    _batch_scan_migrate_once()
     return jsonify({"ok": True, **_get_batch_scan_state()})
 
 
@@ -3089,7 +3200,11 @@ def batch_update_approve_api():
     still in the Plex folder, current title/folder still match
     the scan) — a row that changed since the scan is skipped,
     never forced. Approval is what authorises an overwrite of an
-    existing destination file; nothing else sets that flag."""
+    existing destination file; nothing else sets that flag. A row
+    whose fix is already in place at its destination (approved
+    in-session before resolutions were persisted) reports
+    success instead of failing "File is gone." — the card is
+    resolved and Fixed is credited, not re-tapped."""
     data = request.get_json(force=True, silent=True) or {}
     rows = data.get("rows") or []
     if not isinstance(rows, list) or not rows:
@@ -3099,6 +3214,7 @@ def batch_update_approve_api():
         return jsonify({"ok": False, "error": "Plex folder not set."}), 400
     temp_dir = _temp_dir()
     applied, skipped = [], []
+    resolved_rows, resolved_entries = [], []
     for row in rows:
         if not isinstance(row, dict):
             skipped.append({"path": "", "reason": "Bad row."})
@@ -3108,15 +3224,55 @@ def batch_update_approve_api():
                                      allow_overwrite=True)
         if result.get("ok"):
             applied.append(result)
+            resolved_rows.append(row)
+            resolved_entries.append({
+                **row,
+                "applied": result.get("applied") or [],
+                "path": result.get("destination")
+                        or row.get("path") or "",
+            })
         else:
-            skipped.append({
-                "path": result.get("path") or row.get("path") or "",
-                "reason": result.get("reason") or "Skipped."})
+            kinds = batch_mod.already_applied_kinds(row, output_dir)
+            if kinds is not None:
+                final = row.get("destination") or row.get("path") or ""
+                applied.append({"path": row.get("path") or "",
+                                "ok": True, "applied": kinds,
+                                "destination": final})
+                resolved_rows.append(row)
+                resolved_entries.append({**row, "applied": kinds,
+                                         "path": final})
+            else:
+                skipped.append({
+                    "path": result.get("path") or row.get("path") or "",
+                    "reason": result.get("reason") or "Skipped."})
+    if resolved_rows:
+        # Persist the resolution: the approved rows leave the
+        # saved problems and join the saved applied list, so the
+        # cards do not come back on the next tab open. Rows that
+        # were skipped ("Changed since scan.") are NOT resolved —
+        # they still need approval.
+        _batch_scan_resolve(resolved_rows, resolved_entries)
     flog.log_info(None, "batch-update",
                   f"Approve: {len(applied)} applied, "
                   f"{len(skipped)} skipped.",
                   outcome="success" if applied else "FAIL")
     return jsonify({"ok": True, "applied": applied, "skipped": skipped})
+
+
+@app.route("/api/batch-update/skip", methods=["POST"])
+def batch_update_skip_api():
+    """Persist a skip: drop the given rows from the saved
+    problems so the cards do not come back on the next tab
+    open. Skipping touches nothing on disk and adds nothing to
+    the fixed list — it only records that the user said no to
+    these rows."""
+    data = request.get_json(force=True, silent=True) or {}
+    rows = [r for r in (data.get("rows") or [])
+            if isinstance(r, dict)]
+    if not rows:
+        return jsonify({"ok": False, "error": "No rows selected."}), 400
+    _batch_scan_resolve(rows, [])
+    return jsonify({"ok": True, "skipped": len(rows)})
 
 
 @app.route("/api/review/<job_id>/audio")

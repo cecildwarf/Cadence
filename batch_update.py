@@ -840,6 +840,96 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
             "destination": final}
 
 
+def already_applied_kinds(row: dict, output_dir: str) -> list[str] | None:
+    """The applied kinds for a row whose proposed fix is ALREADY
+    in place at its final location, else None. This is the
+    reconciliation check for scan states saved before approve
+    resolutions were persisted: the user approved the card
+    in-session (file moved + retagged) but the card stayed in
+    the saved state, so a later Approve fails ("File is gone.")
+    and the card would need re-tapping. A row that really is
+    already fixed reports its kinds instead of failing.
+
+    Final location is the row's destination when a move was
+    proposed, else its path. A proposed move only counts when
+    the source is gone — that is what protects "Already in
+    Plex" rows, whose destination copy may already carry the
+    right tags while the root copy still needs a home. Every
+    proposed new value is checked against the file's current
+    tags, with the same comparisons scan_book uses; any
+    mismatch returns None. A row proposing nothing returns
+    None. Kind order matches apply_row (title, album, author,
+    genre, albumsort, move)."""
+    if not isinstance(row, dict):
+        return None
+    path = row.get("path") or ""
+    destination = row.get("destination") or None
+    final = destination or path
+    if not final or not _is_inside(output_dir, final):
+        return None
+    if not os.path.isfile(final):
+        return None
+    moved = bool(destination) and destination != path
+    if moved and os.path.exists(path):
+        return None
+    tags = _tags(final)
+    kinds: list[str] = []
+    new_title = row.get("new_title")
+    if new_title is not None and \
+            new_title != (row.get("current_title") or ""):
+        if (tags["title"] or "") != new_title:
+            return None
+        kinds.append("title")
+    new_album = row.get("new_album")
+    if new_album is not None and \
+            (row.get("current_album") or "").strip() != new_album:
+        if (tags["album"] or "").strip() != new_album:
+            return None
+        kinds.append("album")
+    new_artist = row.get("new_artist")
+    new_artist_sort = row.get("new_artist_sort")
+    artist_change = (
+        (new_artist is not None
+         and new_artist != (row.get("raw_author") or ""))
+        or (new_artist_sort is not None
+            and (row.get("current_artist_sort") or "").strip().lower()
+            != new_artist_sort.strip().lower()))
+    if artist_change:
+        if new_artist is not None and \
+                new_artist != (row.get("raw_author") or ""):
+            if (tags["album_artist"] or "") != new_artist:
+                return None
+        if new_artist_sort is not None and \
+                (row.get("current_artist_sort") or "").strip().lower() \
+                != new_artist_sort.strip().lower():
+            if (tags["artist_sort"] or "").strip().lower() \
+                    != new_artist_sort.strip().lower():
+                return None
+        kinds.append("author")
+    new_genre = row.get("new_genre")
+    if new_genre is not None:
+        current_genres = {g.lower() for g in
+                          parse_genres(row.get("current_genre") or "")}
+        wanted_genres = {g.lower() for g in parse_genres(new_genre)}
+        if current_genres != wanted_genres:
+            if {g.lower() for g in
+                    parse_genres(tags["genre"] or "")} != wanted_genres:
+                return None
+            kinds.append("genre")
+    new_album_sort = row.get("new_album_sort")
+    if new_album_sort is not None and \
+            (row.get("current_album_sort") or "").strip() \
+            != new_album_sort:
+        if (tags["album_sort"] or "").strip() != new_album_sort:
+            return None
+        kinds.append("albumsort")
+    if moved:
+        kinds.append("move")
+    if not kinds:
+        return None
+    return kinds
+
+
 def problem_reason_kinds(reason: str) -> list[str]:
     """The reason kinds inside a needs-approval problem's reason
     string (several can be joined with " · "): "multi_file_folder"
