@@ -154,16 +154,18 @@ def _status(c):
 
 
 def _two_problems(client, monkeypatch):
-    """Two books sharing one folder: both flagged, neither
-    auto-applied — the Double or Nothing shape."""
+    """Two books sharing one folder, carrying the same title tag
+    with no part numbers: the folder cannot be told apart, so
+    both are flagged and neither auto-applies — the Double or
+    Nothing shape."""
     c, tmp_path = client
     _lookup_none(monkeypatch)
     out = tmp_path / "out"
     mixed = out / "Angie Sage" / "Mixed"
     first = mixed / "Flyte [Septimus Heap 2].m4b"
-    second = mixed / "Physik [Septimus Heap 3].m4b"
+    second = mixed / "Flyte [Septimus Heap 2] (copy).m4b"
     _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
-    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    _make_m4b(second, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     assert data["applied"] == []
     assert len(data["problems"]) == 2

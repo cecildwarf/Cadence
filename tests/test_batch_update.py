@@ -6,11 +6,15 @@ GET /api/batch-update/status until it is done (that is what _scan
 does here — the endpoint no longer returns the results itself).
 One scan applies the small fixes itself (title prefix, folder
 layout); problems are listed with their reason and only apply
-after an explicit Approve. A folder holding several audiobooks
-and any destructive move (overwriting a file that is already
-there) always need approval. Tag fixes are stream-copy retags
-(no re-encode, duration unchanged, chapters kept); folder fixes
-are cross-device-safe moves that never delete folders.
+after an explicit Approve. A folder whose books cannot be told
+apart (same title, no part numbers) and any destructive move
+(overwriting a file that is already there) always need
+approval; a folder holding clearly separate books, or parts of
+one book, is handled by the scan itself — separate books are
+fixed one by one, parts are combined into one audiobook.
+Tag fixes are stream-copy retags (no re-encode, duration
+unchanged, chapters kept); folder fixes are cross-device-safe
+moves that never delete folders.
 """
 import hashlib
 import os
@@ -307,13 +311,19 @@ def test_lookup_supplies_position_then_auto_applies(client, monkeypatch):
     assert _scan(c)["applied"] == []
 
 
-def test_mixed_library_reports_all_three_buckets(client, monkeypatch):
+def test_mixed_library_separate_books_auto_apply(client, monkeypatch):
     c, tmp_path = client
     _lookup_none(monkeypatch)
     out = tmp_path / "out"
+    # A lone book with a small title fix (Fyre, not Flyte: the
+    # Mixed folder's Flyte must not duplicate a book already
+    # sitting in its destination folder).
     auto = out / "Angie Sage" / "Septimus Heap" / \
-        "2013 - Flyte [Septimus Heap 2]" / "Flyte (2013) [Septimus Heap 2].m4b"
-    _make_m4b(auto, "Flyte", "Angie Sage", year="2013")
+        "2013 - Fyre [Septimus Heap 7]" / "Fyre (2013) [Septimus Heap 7].m4b"
+    _make_m4b(auto, "Fyre", "Angie Sage", year="2013")
+    # Two clearly separate books sharing one folder (different
+    # titles, different embedded positions) no longer need
+    # approval — each auto-applies into its own series folder.
     mixed = out / "Angie Sage" / "Mixed"
     _make_m4b(mixed / "Flyte [Septimus Heap 2].m4b", "[2] Flyte",
               "Angie Sage", year="2013")
@@ -323,17 +333,22 @@ def test_mixed_library_reports_all_three_buckets(client, monkeypatch):
     _make_m4b(fine, "The Tagged Book", "Ann Author", year="2020")
     data = _scan(c)
     assert data["scanned"] == 4
-    assert len(data["applied"]) == 1
+    assert len(data["applied"]) == 3
     assert data["already_fine"] == 1
-    assert len(data["problems"]) == 2
-    assert all("Shares a folder with 1 other audiobook (.m4b)"
-               in p["reason"] for p in data["problems"])
-    assert all(p["can_approve"] for p in data["problems"])
+    assert data["problems"] == []
+    assert not (mixed / "Flyte [Septimus Heap 2].m4b").exists()
+    assert not (mixed / "Physik [Septimus Heap 3].m4b").exists()
+    assert (out / "Angie Sage" / "Septimus Heap" /
+            "2013 - Flyte [Septimus Heap 2]" /
+            "Flyte [Septimus Heap 2].m4b").is_file()
+    assert (out / "Angie Sage" / "Septimus Heap" /
+            "2013 - Physik [Septimus Heap 3]" /
+            "Physik [Septimus Heap 3].m4b").is_file()
 
 
 # --- Flagged problems: approval required ----------------------------------
 
-def test_multi_file_folder_flagged_not_applied(client, monkeypatch):
+def test_multi_file_folder_separate_books_auto_apply(client, monkeypatch):
     c, tmp_path = client
     _lookup_none(monkeypatch)
     out = tmp_path / "out"
@@ -343,19 +358,19 @@ def test_multi_file_folder_flagged_not_applied(client, monkeypatch):
     _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
     _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
     data = _scan(c)
-    assert data["applied"] == []
-    assert len(data["problems"]) == 2
-    assert all("Shares a folder with 1 other audiobook (.m4b)"
-               in p["reason"] for p in data["problems"])
-    assert all(p["can_approve"] for p in data["problems"])
-    # Nothing moved or retagged by the scan itself.
-    assert first.is_file() and second.is_file()
-    # Approving one applies just that one.
-    done = _approve(c, [data["problems"][0]])
-    assert len(done["applied"]) == 1
-    assert done["skipped"] == []
-    assert second.is_file()
-    assert build_mod.probe_format_tags(str(second))["title"] == "[3] Physik"
+    assert data["problems"] == []
+    assert len(data["applied"]) == 2
+    # Both moved into their own series folders by the scan.
+    assert not first.is_file() and not second.is_file()
+    dest_first = out / "Angie Sage" / "Septimus Heap" / \
+        "2013 - Flyte [Septimus Heap 2]" / "Flyte [Septimus Heap 2].m4b"
+    dest_second = out / "Angie Sage" / "Septimus Heap" / \
+        "2013 - Physik [Septimus Heap 3]" / "Physik [Septimus Heap 3].m4b"
+    assert dest_first.is_file() and dest_second.is_file()
+    assert build_mod.probe_format_tags(str(dest_first))["title"] == \
+        "[2] Flyte"
+    assert build_mod.probe_format_tags(str(dest_second))["title"] == \
+        "[3] Physik"
 
 
 def test_destination_exists_flagged_and_approve_overwrites(client, monkeypatch):
@@ -426,7 +441,8 @@ def test_unreadable_flagged_without_approve(client, monkeypatch):
     bad.parent.mkdir(parents=True)
     bad.write_bytes(b"this is not an m4b at all")
     (out / "Ann Author" / "Good" / "notes.txt").write_text("hi")
-    (out / "Ann Author" / "Good" / "song.mp3").write_bytes(b"x")
+    # (A .mp3 in the folder would be scanned as an audiobook now
+    # — see test_batch_multifile_groups — so no stray .mp3 here.)
     (out / "Ann Author" / "Good" / "._Good.m4b").write_bytes(b"x")
     data = _scan(c)
     assert data["scanned"] == 2
@@ -445,9 +461,12 @@ def test_approve_revalidates_changed_file(client, monkeypatch):
     out = tmp_path / "out"
     mixed = out / "Angie Sage" / "Mixed"
     first = mixed / "Flyte [Septimus Heap 2].m4b"
-    second = mixed / "Physik [Septimus Heap 3].m4b"
+    # A second copy carrying the same title tag, no part numbers:
+    # the folder cannot be told apart, so both books stay flagged
+    # (the approval row these tests need) instead of auto-applying.
+    second = mixed / "Flyte [Septimus Heap 2] (copy).m4b"
     _make_m4b(first, "Flyte", "Angie Sage", year="2013")
-    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    _make_m4b(second, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     row = next(p for p in data["problems"]
                if p["filename"] == "Flyte [Septimus Heap 2].m4b")
@@ -947,9 +966,12 @@ def test_albumsort_preview_row_shows_padded_form(client, monkeypatch):
     out = tmp_path / "out"
     mixed = out / "Angie Sage" / "Mixed"
     first = mixed / "Flyte [Septimus Heap 2].m4b"
-    second = mixed / "Physik [Septimus Heap 3].m4b"
+    # A second copy carrying the same title tag, no part numbers:
+    # the folder cannot be told apart, so both books stay flagged
+    # (the approval row these tests need) instead of auto-applying.
+    second = mixed / "Flyte [Septimus Heap 2] (copy).m4b"
     _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
-    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    _make_m4b(second, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     assert len(data["problems"]) == 2
     row = next(p for p in data["problems"]
@@ -969,9 +991,12 @@ def test_approve_revalidates_changed_albumsort(client, monkeypatch):
     out = tmp_path / "out"
     mixed = out / "Angie Sage" / "Mixed"
     first = mixed / "Flyte [Septimus Heap 2].m4b"
-    second = mixed / "Physik [Septimus Heap 3].m4b"
+    # A second copy carrying the same title tag, no part numbers:
+    # the folder cannot be told apart, so both books stay flagged
+    # (the approval row these tests need) instead of auto-applying.
+    second = mixed / "Flyte [Septimus Heap 2] (copy).m4b"
     _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
-    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    _make_m4b(second, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     row = next(p for p in data["problems"]
                if p["filename"] == "Flyte [Septimus Heap 2].m4b")
@@ -1021,9 +1046,12 @@ def test_album_fix_applies_through_approve_when_flagged(
     out = tmp_path / "out"
     mixed = out / "Angie Sage" / "Mixed"
     first = mixed / "Flyte [Septimus Heap 2].m4b"
-    second = mixed / "Physik [Septimus Heap 3].m4b"
+    # A second copy carrying the same title tag, no part numbers:
+    # the folder cannot be told apart, so both books stay flagged
+    # (the approval row these tests need) instead of auto-applying.
+    second = mixed / "Flyte [Septimus Heap 2] (copy).m4b"
     _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
-    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    _make_m4b(second, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     row = next(p for p in data["problems"]
                if p["filename"] == "Flyte [Septimus Heap 2].m4b")
@@ -1077,9 +1105,12 @@ def test_approve_revalidates_changed_album(client, monkeypatch):
     out = tmp_path / "out"
     mixed = out / "Angie Sage" / "Mixed"
     first = mixed / "Flyte [Septimus Heap 2].m4b"
-    second = mixed / "Physik [Septimus Heap 3].m4b"
+    # A second copy carrying the same title tag, no part numbers:
+    # the folder cannot be told apart, so both books stay flagged
+    # (the approval row these tests need) instead of auto-applying.
+    second = mixed / "Flyte [Septimus Heap 2] (copy).m4b"
     _make_m4b(first, "[2] Flyte", "Angie Sage", year="2013")
-    _make_m4b(second, "[3] Physik", "Angie Sage", year="2013")
+    _make_m4b(second, "[2] Flyte", "Angie Sage", year="2013")
     data = _scan(c)
     row = next(p for p in data["problems"]
                if p["filename"] == "Flyte [Septimus Heap 2].m4b")

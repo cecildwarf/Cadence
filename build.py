@@ -860,3 +860,164 @@ def build_m4b(files: list[dict], metadata: dict, output_path: str,
     return {"output_path": output_path, "duration": out_dur, "size": size,
             "input_duration": total_in, "input_files": len(files),
             "ffmpeg_cmd": cmd}
+
+
+def merge_parts_m4b(files: list[dict], metadata: dict,
+                    chapters: list[dict], output_path: str,
+                    temp_dir: str, log=None) -> dict:
+    """Stream-copy concat of same-format parts into one .m4b.
+
+    The batch scan's combine path: several files that are parts
+    of ONE audiobook (same book, "Part 1" / "Part 2" markers)
+    become a single .m4b — no re-encode, unlike build_m4b,
+    which re-encodes MP3 inputs to AAC. That is why the codec
+    must match: the concat demuxer with ``-c:a copy`` needs one
+    consistent codec, and a sample-rate/channel mismatch across
+    parts would mis-declare the merged track's rate. Any
+    mismatch raises BuildError and nothing is written.
+
+    files: [{path, duration, codec, sample_rate, channels}] in
+        part order (the caller sorts by part number).
+    metadata: title (bare), series_position, author, genre,
+        year, series — the merged file is tagged "[N] Title"
+        with the album mirror, album_artist/artist, genre and
+        date, plus the series atoms when the series is known.
+    chapters: the merged chapter list ([{title, start_sec,
+        length_sec}], already offset by the caller) — may be
+        empty when no part carries chapters, in which case the
+        output simply has none.
+    Returns {"output_path", "duration", "size",
+    "input_duration", "input_files": n}. Raises BuildError on
+    ANY failure — output_path is never left partial (the merge
+    goes to a temp file first and only moves into place once
+    duration, chapters and tags all verify).
+    """
+    def _log(stage, level, msg, **kw):
+        if log is not None:
+            log(stage, level, msg, **kw)
+
+    if not files:
+        raise BuildError("Combine called with no part files.")
+    for f in files:
+        if not os.path.exists(f["path"]):
+            raise BuildError(
+                f"Part file missing at combine time: {f['path']}")
+    codecs = {(f.get("codec") or "unknown") for f in files}
+    if len(codecs) > 1:
+        raise BuildError(
+            "Parts have different audio formats "
+            f"({', '.join(sorted(codecs))}) — can't combine "
+            "automatically")
+    rates = {(f.get("sample_rate") or 0) for f in files}
+    if len(rates) > 1:
+        raise BuildError(
+            "Parts have different sample rates "
+            f"({', '.join(str(r) for r in sorted(rates))}) — can't "
+            "combine automatically")
+    channel_counts = {(f.get("channels") or 0) for f in files}
+    if len(channel_counts) > 1:
+        raise BuildError(
+            "Parts have different channel counts — can't combine "
+            "automatically")
+    total_in = sum(float(f["duration"]) for f in files)
+
+    os.makedirs(temp_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+
+    display_title = series_title_tag(metadata.get("title", ""),
+                                     metadata.get("series_position"))
+    meta_tags = {
+        "title": display_title,
+        "album": display_title,
+        "album_artist": metadata.get("author", ""),
+        "artist": metadata.get("author", ""),
+        "genre": metadata.get("genre", ""),
+        "date": str(metadata.get("year", "") or ""),
+    }
+    tmp_meta = os.path.join(temp_dir, "merge-ffmetadata.txt")
+    tmp_list = os.path.join(temp_dir, "merge-concat.txt")
+    tmp_out = os.path.join(temp_dir, "merge-output.m4b")
+    write_ffmetadata(chapters, tmp_meta, metadata=meta_tags)
+    write_concat_list([f["path"] for f in files], tmp_list)
+
+    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error",
+           "-f", "concat", "-safe", "0", "-i", tmp_list,
+           "-i", tmp_meta,
+           "-map", "0:a", "-map_metadata", "1"]
+    if chapters:
+        cmd += ["-map_chapters", "1"]
+    cmd += ["-c:a", "copy", "-f", "mp4", tmp_out]
+    _log("build", "INFO",
+         f"Merging {len(files)} part(s), total input duration "
+         f"{total_in:.1f}s, target {output_path} (stream-copy)")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=3600)
+    except FileNotFoundError as exc:
+        raise BuildError(f"ffmpeg not found on this system: {exc}") from exc
+    if proc.returncode != 0:
+        raise BuildError(
+            f"ffmpeg part merge failed (exit {proc.returncode}): "
+            f"{(proc.stderr or '').strip()[-2000:] or '(no stderr)'}")
+    if not os.path.exists(tmp_out) or os.path.getsize(tmp_out) == 0:
+        raise BuildError(
+            "ffmpeg exited 0 but produced no merged file "
+            f"(stderr: {(proc.stderr or '').strip()[-500:] or '(empty)'})")
+
+    out_probe = probe(tmp_out)
+    out_dur = out_probe["duration"]
+    diff_pct = abs(out_dur - total_in) / total_in * 100 if total_in else 100
+    _log("build", "INFO",
+         f"Merge duration check: input {total_in:.1f}s, output "
+         f"{out_dur:.1f}s, difference {diff_pct:.2f}% (limit 2%)",
+         outcome="pass" if diff_pct <= 2 else "FAIL")
+    if diff_pct > 2:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Merge duration check FAILED: output {out_dur:.1f}s vs "
+            f"input {total_in:.1f}s — difference {diff_pct:.2f}% "
+            f"exceeds 2%. The merge is incomplete; nothing was moved.")
+    if chapters:
+        got = probe_chapters(tmp_out)
+        if len(got) != len(chapters):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+            raise BuildError(
+                f"Merge wrote {len(got)} chapters, expected "
+                f"{len(chapters)} — refusing to trust {tmp_out}")
+    got_tags = probe_format_tags(tmp_out)
+    if (got_tags.get("title") or "").strip() != display_title:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Merge title did not stick (reads "
+            f"{(got_tags.get('title') or '')!r}, expected "
+            f"{display_title!r})")
+    if (got_tags.get("album") or "").strip() != display_title:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise BuildError(
+            f"Merge album did not stick (reads "
+            f"{(got_tags.get('album') or '')!r}, expected "
+            f"{display_title!r})")
+
+    _write_sort_atoms(tmp_out, series_atoms(
+        metadata.get("series"), metadata.get("series_position")))
+    move_file(tmp_out, output_path)
+    size = os.path.getsize(output_path)
+    _log("build", "INFO",
+         f"Parts merged: {output_path} ({size / 1e6:.1f} MB, "
+         f"{out_dur:.1f}s)",
+         outcome="success")
+    return {"output_path": output_path, "duration": out_dur,
+            "size": size, "input_duration": total_in,
+            "input_files": len(files)}

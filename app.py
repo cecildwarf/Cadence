@@ -3038,7 +3038,8 @@ def _run_batch_scan(output_dir: str, temp_dir: str,
             output_dir, temp_dir, lookup_fn=_batch_lookup,
             log=_batch_log, categories=categories,
             progress_fn=_batch_scan_progress,
-            counts_fn=_batch_scan_counts)
+            counts_fn=_batch_scan_counts,
+            processed_dir=_processed_dir())
         plex_configured = bool((SETTINGS.get("plex_url") or "").strip()
                                and (SETTINGS.get("plex_token") or "")
                                .strip())
@@ -3221,7 +3222,8 @@ def batch_update_approve_api():
             continue
         result = batch_mod.apply_row(row, output_dir, temp_dir,
                                      log=_batch_log,
-                                     allow_overwrite=True)
+                                     allow_overwrite=True,
+                                     processed_dir=_processed_dir())
         if result.get("ok"):
             applied.append(result)
             resolved_rows.append(row)

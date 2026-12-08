@@ -126,7 +126,9 @@ def _scan(c):
 
 def _mixed_library(tmp_path):
     """One book with a small title fix, plus two books sharing one
-    folder (flagged: folder holds 2 audiobooks, needs approval)."""
+    folder (flagged: folder holds 2 audiobooks, needs approval).
+    The pair cannot be told apart — both carry the title tag
+    "Queste" with no part numbers — so they stay flagged."""
     flyte = tmp_path / "out" / "Angie Sage" / "Septimus Heap" / \
         "2013 - Flyte [Septimus Heap 2]" / \
         "Flyte (2013) [Septimus Heap 2].m4b"
@@ -134,7 +136,7 @@ def _mixed_library(tmp_path):
     queste = tmp_path / "out" / "Angie Sage" / "Mixed" / "Queste.m4b"
     _make_m4b(queste, "Queste", "Angie Sage", year="2013")
     syren = tmp_path / "out" / "Angie Sage" / "Mixed" / "Syren.m4b"
-    _make_m4b(syren, "Syren", "Angie Sage", year="2013")
+    _make_m4b(syren, "Queste", "Angie Sage", year="2013")
     return flyte, queste, syren
 
 
