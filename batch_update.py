@@ -49,12 +49,13 @@ folder and applies best practices across the library.
     is build.move_file(), the cross-device-safe move. A move
     never deletes folders: an old folder left empty stays in
     place. Two exceptions, both stream-copy, never re-encoded:
-    an .mp3 source is written out as .m4b when it is fixed
-    (the retag writes .m4b), and parts of one book are
-    concatenated into a single .m4b (build.merge_parts_m4b).
-  * The scan covers .m4b AND .mp3 files in the completed
-    folder — an .mp3 is an audiobook too, fixed exactly like
-    an .m4b.
+    a converting source (.mp3 or .opus) is written out as .m4b
+    when it is fixed (the retag writes .m4b), and parts of one
+    book are concatenated into a single .m4b
+    (build.merge_parts_m4b).
+  * The scan covers .m4b, .mp3 AND .opus files in the completed
+    folder — an .mp3 or .opus is an audiobook too, fixed exactly
+    like an .m4b.
   * Authors appearing in two forms across the library ("Angie
     Sage" on some files, "Sage, Angie" on others) are flagged in
     the results. The files are fixed automatically, but fixing
@@ -303,6 +304,13 @@ def _tags(path: str) -> dict:
     carries the [N] prefix) and the Genre tag. Missing tags are
     empty strings — never an exception."""
     raw = build_mod.probe_format_tags(path)
+    # Ogg/Opus files carry their tags on the stream (Vorbis
+    # comments), not the format — format tags come back empty
+    # for them, so fill the gaps from the stream tags. Format
+    # tags win on a key collision.
+    merged = dict(build_mod.probe_stream_tags(path))
+    merged.update(raw)
+    raw = merged
     lower = {str(k).lower(): str(v) for k, v in raw.items()}
 
     def get(*names: str) -> str:
@@ -318,7 +326,7 @@ def _tags(path: str) -> dict:
         "year": (get("date") or "")[:4],
         "album_artist": get("album_artist", "albumartist"),
         "artist_sort": get("sort_album_artist", "album_artist_sort",
-                           "sort_albumartist"),
+                           "sort_albumartist", "artist_sort"),
         "album_sort": get("sort_album", "album_sort"),
         "album": get("album"),
         "genre": get("genre"),
@@ -335,13 +343,13 @@ def _is_inside(base: str, path: str) -> bool:
 
 
 def _count_audiobooks(folder: str, exclude=None) -> int:
-    """Audiobooks (.m4b and .mp3, not dot-files) sitting in one
-    folder. ``exclude`` (one path, or several) is left out of
-    the count — the destination-occupied gate counts the OTHER
-    books in a folder, not the book being moved (or the parts
-    being combined out of it). The plain count (no exclude)
-    includes the book itself: the folder reason says "N other
-    audiobooks", i.e. count minus one."""
+    """Audiobooks (.m4b, .mp3 and .opus, not dot-files) sitting
+    in one folder. ``exclude`` (one path, or several) is left
+    out of the count — the destination-occupied gate counts the
+    OTHER books in a folder, not the book being moved (or the
+    parts being combined out of it). The plain count (no
+    exclude) includes the book itself: the folder reason says
+    "N other audiobooks", i.e. count minus one."""
     try:
         names = os.listdir(folder)
     except OSError:
@@ -356,7 +364,8 @@ def _count_audiobooks(folder: str, exclude=None) -> int:
     for n in names:
         if n.startswith("."):
             continue
-        if os.path.splitext(n)[1].lower() not in (".m4b", ".mp3"):
+        if os.path.splitext(n)[1].lower() not in (
+                ".m4b", ".mp3", ".opus"):
             continue
         if os.path.realpath(os.path.join(folder, n)) in excluded:
             continue
@@ -392,18 +401,18 @@ def _refresh_folder_segment(reason: str, live_count: int) -> str:
 
 
 def refresh_problem_folder_counts(problems: list[dict]) -> None:
-    """Recount the audiobooks (.m4b + .mp3) in each actionable
-    problem's folder RIGHT NOW and rewrite the multi-file count
-    in its served reason (cached by folder — many problems
-    share one). The persisted scan record is never touched:
-    callers refresh the copy served from the status endpoint,
-    so the scan-time truth stays on disk and the card shows
-    today's count. A folder that no longer holds the file (or
-    any audiobook) keeps its scan-time reason — approve
-    re-validates the file anyway. An ambiguity explanation
-    ("Can't tell if...") is a separate " · " segment and is
-    kept exactly as scanned — only the count segment is
-    rewritten."""
+    """Recount the audiobooks (.m4b + .mp3 + .opus) in each
+    actionable problem's folder RIGHT NOW and rewrite the
+    multi-file count in its served reason (cached by folder —
+    many problems share one). The persisted scan record is
+    never touched: callers refresh the copy served from the
+    status endpoint, so the scan-time truth stays on disk and
+    the card shows today's count. A folder that no longer holds
+    the file (or any audiobook) keeps its scan-time reason —
+    approve re-validates the file anyway. An ambiguity
+    explanation ("Can't tell if...") is a separate " · "
+    segment and is kept exactly as scanned — only the count
+    segment is rewritten."""
     cache: dict[str, int] = {}
     for problem in problems or []:
         if not problem.get("can_approve"):
@@ -483,11 +492,89 @@ def resolve_series(path: str, output_dir: str, tags: dict,
             "year": year, "author": author, "bare_title": bare}
 
 
+_DAMAGED_PLAIN = (
+    "This file is damaged and can't be read. Re-download it "
+    "from its source — retagging can't fix it.")
+_UNREADABLE_PLAIN = (
+    "Cadence couldn't read this file. Re-download it from its "
+    "source and scan again.")
+_UNOPENABLE_PLAIN = (
+    "Cadence couldn't open this file. Check it's still there "
+    "and readable, then scan again.")
+
+
+def plain_unreadable_reason(exc: Exception) -> tuple[str, str]:
+    """(plain reason, raw exception text) for a file Cadence
+    could not read. The card shows the plain reason only — the
+    raw ffprobe dump never belongs on a main page (full errors
+    live in Logs). The raw text rides along as the technical
+    detail, behind a toggle on the card.
+
+    A missing moov atom (or "Invalid data found when processing
+    input") means the file's index is gone — usually a download
+    cut off partway — and no retag or repair inside Cadence can
+    bring it back: the file has to be re-downloaded."""
+    raw = str(exc)
+    if isinstance(exc, OSError):
+        return _UNOPENABLE_PLAIN, raw
+    if "moov atom not found" in raw or \
+            "Invalid data found when processing input" in raw:
+        return _DAMAGED_PLAIN, raw
+    return _UNREADABLE_PLAIN, raw
+
+
+def split_legacy_unreadable_reason(problem: dict) -> None:
+    """Split a saved failed problem's raw probe dump into a plain
+    reason + technical detail, in place, on the SERVED copy
+    only — the persisted record is never rewritten. States saved
+    before the plain wording existed carry the dump as the
+    reason ("Unreadable: ffprobe failed for ..."); after this
+    split the card reads plainly without waiting for a re-scan.
+    Rows that already carry a technical detail, or whose reason
+    is not a probe dump, are left alone."""
+    if not problem.get("failed") or problem.get("technical_detail"):
+        return
+    reason = problem.get("reason") or ""
+    if "ffprobe" not in reason:
+        return
+    plain, _raw = plain_unreadable_reason(
+        Exception(reason.replace("Unreadable: ", "", 1)))
+    problem["reason"] = plain
+    problem["technical_detail"] = reason
+
+
+def _try_salvage(path: str, exc: Exception,
+                 temp_dir: str | None,
+                 processed_dir: str | None) -> dict | None:
+    """One salvage attempt for a probe failure, else None. Only
+    for .m4b files whose error says the moov is missing (or the
+    input data is invalid) — other probe failures (timeout,
+    unparseable output, zero duration) have no atom-size repair
+    to attempt. A salvage also needs a temp folder for the
+    repaired copy and a Processed folder for the original to go
+    to afterwards; without either, there is nowhere safe for
+    the repair to land, so no attempt is made. Never raises."""
+    if not temp_dir or not (processed_dir or "").strip():
+        return None
+    if os.path.splitext(path)[1].lower() != ".m4b":
+        return None
+    text = str(exc)
+    if "moov atom not found" not in text and \
+            "Invalid data found when processing input" not in text:
+        return None
+    try:
+        return build_mod.salvage_moov(path, temp_dir)
+    except Exception:
+        return None
+
+
 def scan_book(path: str, output_dir: str, lookup_fn=None,
               folder_audiobook_count: int = 1,
-              categories: list[str] | None = None) -> dict:
-    """The batch-update proposal for one audiobook (.m4b or
-    .mp3).
+              categories: list[str] | None = None,
+              temp_dir: str | None = None,
+              processed_dir: str | None = None) -> dict:
+    """The batch-update proposal for one audiobook (.m4b, .mp3
+    or .opus).
 
     Returns {"path", "rel_path", "filename", "author", "title",
     "current_title", "new_title" | None, "current_folder",
@@ -502,17 +589,25 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
     "changes" is empty when the book is already fine; "flag_reason"
     is "" for a small fix that may auto-apply, and the reason it
     needs approval otherwise. An unreadable file returns
-    {"path", "skipped": reason} instead. Nothing is written,
-    moved or retagged here. "has_title_tag" says whether the
-    file carries its own title tag (a file looked up under its
-    filename has none — folder classification needs to know).
+    {"path", "skipped": plain reason, "skipped_detail": raw
+    ffprobe text} instead — the card shows the plain reason,
+    the raw text rides behind a toggle. A file whose probe
+    fails with a missing moov gets ONE salvage attempt first
+    (see _try_salvage): when the moov is present behind a
+    corrupt atom size, the repaired copy is scanned as the
+    book, and the proposal carries "salvaged" so apply_row
+    can place the repair and archive the original. Nothing is
+    written, moved or retagged here. "has_title_tag" says
+    whether the file carries its own title tag (a file looked
+    up under its filename has none — folder classification
+    needs to know).
 
-    An .mp3 source fixed here becomes .m4b: the retag writes
-    .m4b staging, so whenever an .mp3 has changes its
-    destination filename ends in .m4b (a .m4b stream landing
-    in a .mp3-named file would be broken). A move-only .mp3 is
-    retagged on the way (same tags, new container) — see
-    apply_row.
+    A converting source (.mp3 or .opus) fixed here becomes .m4b:
+    the retag writes .m4b staging, so whenever such a file has
+    changes its destination filename ends in .m4b (a .m4b stream
+    landing in a .mp3/.opus-named file would be broken). A
+    move-only converting file is retagged on the way (same tags,
+    new container) — see apply_row.
 
     Author: a file whose Album Artist is in "Last, First" form
     (contains a comma) or whose Album Artist Sort does not match
@@ -531,11 +626,26 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
     categories ONLY; a series name is never written into it.
     With no categories, the Genre tag is never touched.
     """
+    salvaged = None
     try:
         info = build_mod.probe(path)
     except Exception as exc:
-        return {"path": path, "skipped": f"Unreadable: {exc}"}
-    tags = _tags(path)
+        salvaged = _try_salvage(path, exc, temp_dir, processed_dir)
+        if salvaged is None:
+            plain, raw = plain_unreadable_reason(exc)
+            return {"path": path, "skipped": plain,
+                    "skipped_detail": f"Unreadable: {raw}"}
+        try:
+            info = build_mod.probe(salvaged["temp_path"])
+        except Exception:
+            plain, raw = plain_unreadable_reason(exc)
+            return {"path": path, "skipped": plain,
+                    "skipped_detail": f"Unreadable: {raw}"}
+    # Tags come from the repaired copy when salvaged (the
+    # original cannot be read); every path/folder decision
+    # below still uses the original's location.
+    read_path = salvaged["temp_path"] if salvaged else path
+    tags = _tags(read_path)
     filename = os.path.basename(path)
     stem = os.path.splitext(filename)[0]
     has_title_tag = bool(tags["title"])
@@ -618,11 +728,13 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
 
     new_folder = None
     destination = None
-    # An .mp3 fixed here becomes .m4b (the retag writes .m4b
-    # staging), so its destination filename ends in .m4b
-    # whenever the file will be retagged or moved.
-    is_mp3 = os.path.splitext(filename)[1].lower() == ".mp3"
-    dest_filename = (stem + ".m4b") if is_mp3 else filename
+    # A converting source (.mp3 or .opus) fixed here becomes
+    # .m4b (the retag writes .m4b staging), so its destination
+    # filename ends in .m4b whenever the file will be retagged
+    # or moved.
+    needs_convert = os.path.splitext(filename)[1].lower() in (
+        ".mp3", ".opus")
+    dest_filename = (stem + ".m4b") if needs_convert else filename
     # Folder check needs a real author and title, and — when the
     # book is in a series — a series name: without it the right
     # folder cannot be computed, so the folder is left alone
@@ -639,10 +751,11 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
             new_folder = expected_folder
             destination = os.path.join(expected_folder, dest_filename)
             changes.append("move")
-    # A retag-only .mp3 still converts: its destination is the
-    # .m4b name in the same folder, so the retag lands in a
-    # file Plex (and the next scan) reads as .m4b.
-    if is_mp3 and destination is None and (
+    # A retag-only converting file still converts: its
+    # destination is the .m4b name in the same folder, so the
+    # retag lands in a file Plex (and the next scan) reads as
+    # .m4b.
+    if needs_convert and destination is None and (
             new_title is not None or new_album is not None
             or new_artist is not None or new_artist_sort is not None
             or new_genre is not None or new_album_sort is not None):
@@ -658,8 +771,8 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
     # overwrite it, and a move into a folder that already holds
     # another audiobook would leave two books in one folder —
     # both wait for approval too. The destination-occupied
-    # count leaves the book itself out: a retag-only .mp3
-    # converts in its own folder, and that folder already
+    # count leaves the book itself out: a retag-only converting
+    # file converts in its own folder, and that folder already
     # holding this one book is not a second book.
     reasons: list[str] = []
     if changes and folder_audiobook_count > 1:
@@ -702,6 +815,7 @@ def scan_book(path: str, output_dir: str, lookup_fn=None,
         "folder_file_count": folder_audiobook_count,
         "flag_reason": " · ".join(reasons),
         "needs_approval": bool(reasons),
+        "salvaged": salvaged,
     }
 
 
@@ -997,16 +1111,19 @@ def _build_combine_job(folder: str, parts: list[tuple[dict, int]],
 
 def scan_output_dir(output_dir: str, lookup_fn=None,
                     categories: list[str] | None = None,
-                    progress_fn=None) -> dict:
-    """Walk the completed folder for audiobooks (.m4b and .mp3)
-    and propose fixes.
+                    progress_fn=None, temp_dir: str | None = None,
+                    processed_dir: str | None = None) -> dict:
+    """Walk the completed folder for audiobooks (.m4b, .mp3 and
+    .opus) and propose fixes.
 
     Returns {"scanned", "proposals" (books with changes, sorted
-    by author/title), "already_fine", "skipped" (unreadable files
-    with reasons), "books" (every readable book's series/author
-    record, for the author-split flag and the per-series list),
-    "combines" (one job per folder whose files are parts of a
-    single audiobook — the parts' per-file proposals are
+    by author/title), "already_fine", "skipped" (unreadable
+    files with a plain reason and the raw ffprobe text as
+    "technical_detail"), "books" (every readable book's
+    series/author record, for the author-split flag and the
+    per-series list), "combines" (one job per folder whose files
+    are parts of a single audiobook — the parts' per-file
+    proposals are
     replaced by the one combined book)}. Read-only — no file
     is touched. Dot-files (AppleDouble "._" clutter) are
     ignored, not scanned. progress_fn(done, total, stage),
@@ -1027,7 +1144,8 @@ def scan_output_dir(output_dir: str, lookup_fn=None,
         for name in sorted(files):
             if name.startswith("."):
                 continue
-            if os.path.splitext(name)[1].lower() not in (".m4b", ".mp3"):
+            if os.path.splitext(name)[1].lower() not in (
+                    ".m4b", ".mp3", ".opus"):
                 continue
             found.append(os.path.join(root, name))
     counts: dict[str, int] = {}
@@ -1041,14 +1159,17 @@ def scan_output_dir(output_dir: str, lookup_fn=None,
     for i, path in enumerate(found):
         result = scan_book(path, output_dir, lookup_fn,
                            folder_audiobook_count=counts[os.path.dirname(path)],
-                           categories=categories)
+                           categories=categories,
+                           temp_dir=temp_dir,
+                           processed_dir=processed_dir)
         scanned_results[path] = result
         if result.get("skipped"):
             skipped.append({
                 "path": path,
                 "rel_path": os.path.relpath(path, output_dir),
                 "filename": os.path.basename(path),
-                "reason": result["skipped"]})
+                "reason": result["skipped"],
+                "technical_detail": result.get("skipped_detail")})
         else:
             books.append({
                 "path": path,
@@ -1059,7 +1180,9 @@ def scan_output_dir(output_dir: str, lookup_fn=None,
                 "series": result["series"],
                 "series_position": result["series_position"],
             })
-            if result["changes"]:
+            # A salvaged book is a proposal even with no other
+            # changes: the repair itself has to be placed.
+            if result["changes"] or result.get("salvaged"):
                 proposals.append(result)
         if progress_fn is not None:
             progress_fn(i + 1, len(found), "scanning")
@@ -1291,6 +1414,14 @@ def combine_parts(job: dict, output_dir: str, temp_dir: str,
                 os.remove(destination)
             except OSError:
                 pass
+        # A failure whose text carries a verbatim ffprobe dump
+        # gets the plain wording + technical detail, like a
+        # skipped file; other failures (codec mismatch, move
+        # errors) are already one line and stay as they are.
+        if "ffprobe" in str(exc):
+            plain, raw = plain_unreadable_reason(exc)
+            return {"path": path, "ok": False, "reason": plain,
+                    "technical_detail": f"Combine failed: {raw}"}
         return {"path": path, "ok": False,
                 "reason": f"Combine failed: {exc}"}
     if log is not None:
@@ -1301,6 +1432,226 @@ def combine_parts(job: dict, output_dir: str, temp_dir: str,
     return {"path": path, "ok": True,
             "applied": list(proposal.get("changes") or []),
             "destination": destination}
+
+
+def _apply_salvaged_row(row: dict, output_dir: str, temp_dir: str,
+                        log=None, allow_overwrite: bool = False,
+                        processed_dir: str | None = None) -> dict:
+    """Apply a salvaged row: the repaired copy replaces the
+    corrupt original, and the original moves to Processed.
+
+    Safe order, so a failure never leaves the book half-done:
+    the repaired (and retagged, when the row has tag fixes)
+    file is placed next to the destination under a
+    ".salvage-tmp" name and verified there (probe + tags read
+    back); only then does the original move to Processed, and
+    only then is the verified file renamed into place. Any
+    failure before the original moves leaves everything
+    exactly as it was; a failure after it moves the original
+    back. The original is NEVER deleted. A repaired copy left
+    over from the scan is reused when it is still there,
+    otherwise the repair is re-run from the original (so an
+    approval tap days later still works after a restart or a
+    temp cleanup).
+
+    Returns the same shape as apply_row.
+    """
+    path = (row.get("path") or "")
+    salvaged = row.get("salvaged") or {}
+    temp_path = salvaged.get("temp_path") or ""
+    processed = (processed_dir or "").strip()
+    if not path or not _is_inside(output_dir, path):
+        return {"path": path, "ok": False,
+                "reason": "Outside Plex folder."}
+    if not os.path.isfile(path):
+        return {"path": path, "ok": False, "reason": "File is gone."}
+    if not processed:
+        return {"path": path, "ok": False,
+                "reason": "Processed folder not set — the original "
+                          "has nowhere safe to go after the repair"}
+    current_folder = os.path.relpath(os.path.dirname(path), output_dir)
+    if current_folder != (row.get("current_folder") or ""):
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
+    # The repaired copy: reuse the scan's temp file when it is
+    # still there, else repair again from the original.
+    if not temp_path or not os.path.isfile(temp_path):
+        try:
+            fresh = build_mod.salvage_moov(path, temp_dir, log=log)
+        except Exception:
+            fresh = None
+        if fresh is None:
+            return {"path": path, "ok": False,
+                    "reason": _DAMAGED_PLAIN,
+                    "technical_detail": "Salvage failed: the file "
+                                        "could not be repaired"}
+        temp_path = fresh["temp_path"]
+        salvaged = fresh
+    # The repaired file's tags must still match what the scan
+    # saw — a retag since the scan means the row no longer
+    # applies. (The original itself cannot be read, so it is
+    # checked by existence + folder above, not by tags.)
+    tags = _tags(temp_path)
+    current_title = tags["title"] or os.path.splitext(
+        os.path.basename(path))[0]
+    if current_title != (row.get("current_title") or ""):
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
+    if "raw_author" in row and \
+            (row.get("raw_author") or "") != tags["album_artist"]:
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
+    if "current_genre" in row and \
+            (row.get("current_genre") or "") != tags["genre"]:
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
+    if "current_album_sort" in row and \
+            (row.get("current_album_sort") or "") != tags["album_sort"]:
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
+    if "current_album" in row and \
+            (row.get("current_album") or "") != tags["album"]:
+        return {"path": path, "ok": False,
+                "reason": "Changed since scan."}
+    destination = row.get("destination") or None
+    final = destination or path
+    if final != path and os.path.exists(final) and not allow_overwrite:
+        return {"path": path, "ok": False,
+                "reason": "Already in Plex."}
+    new_title = row.get("new_title") or None
+    new_album = row.get("new_album") or None
+    new_artist = row.get("new_artist") or None
+    new_artist_sort = row.get("new_artist_sort") or None
+    new_genre = row.get("new_genre") or None
+    new_album_sort = row.get("new_album_sort") or None
+    retag_title = (new_title
+                   if new_title and new_title != current_title
+                   else None)
+    needs_retag = (retag_title is not None or new_album is not None
+                   or new_artist is not None
+                   or new_artist_sort is not None
+                   or new_genre is not None
+                   or new_album_sort is not None)
+    placed_tmp = final + ".salvage-tmp"
+    staging = None
+    moved_original_to = None
+    try:
+        os.makedirs(os.path.dirname(final) or ".", exist_ok=True)
+        if needs_retag:
+            os.makedirs(temp_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                    prefix="batch-retitle-", suffix=".m4b",
+                    dir=temp_dir, delete=False) as tmp:
+                staging = tmp.name
+            build_mod.rewrite_title_tag(
+                temp_path, retag_title or current_title, staging,
+                temp_dir, log=log, artist=new_artist,
+                artist_sort=new_artist_sort, genre=new_genre,
+                album_sort=new_album_sort,
+                series_name=row.get("series") or None,
+                series_position=row.get("series_position") or None)
+            build_mod.move_file(staging, placed_tmp)
+            staging = None
+        else:
+            build_mod.move_file(temp_path, placed_tmp)
+            temp_path = None
+        # Verify the placed file before the original moves: a
+        # sane duration and the expected title tag.
+        placed_info = build_mod.probe(placed_tmp)
+        if placed_info["duration"] <= 0:
+            raise build_mod.BuildError(
+                f"Repaired file has no duration: {placed_tmp}")
+        placed_tags = _tags(placed_tmp)
+        expected_title = retag_title or current_title
+        if (placed_tags["title"] or "") != expected_title:
+            raise build_mod.BuildError(
+                f"Repaired file title reads "
+                f"{placed_tags['title']!r}, expected "
+                f"{expected_title!r}")
+        # Only now does the original move — to Processed, never
+        # deleted — then the verified file takes its place.
+        author_folder = plex_output.sanitise(
+            row.get("author") or "Unknown Author")
+        book_folder = plex_output.sanitise(
+            row.get("title") or "Unknown Book")
+        dest_dir = os.path.join(processed, author_folder,
+                                book_folder)
+        os.makedirs(dest_dir, exist_ok=True)
+        original_dest = os.path.join(dest_dir,
+                                     os.path.basename(path))
+        if os.path.exists(original_dest):
+            stem, ext = os.path.splitext(os.path.basename(path))
+            n = 2
+            while os.path.exists(original_dest):
+                original_dest = os.path.join(
+                    dest_dir, f"{stem} ({n}){ext}")
+                n += 1
+        build_mod.move_file(path, original_dest)
+        moved_original_to = original_dest
+        build_mod.move_file(placed_tmp, final)
+        placed_tmp = None
+        # Read back at the destination, as placed — a failure
+        # here still rolls the original back (except below).
+        final_tags = _tags(final)
+        if (final_tags["title"] or "") != (new_title or current_title):
+            raise build_mod.BuildError(
+                "the placed file's title does not read back as "
+                "expected")
+    except Exception as exc:
+        if log is not None:
+            log("build", "ERROR",
+                f"Salvaged repair failed for {path}: {exc}")
+        if moved_original_to is not None:
+            try:
+                build_mod.move_file(moved_original_to, path)
+            except Exception:
+                if log is not None:
+                    log("build", "ERROR",
+                        f"Rollback failed for {path}: the original "
+                        f"is still at {moved_original_to}")
+        for leftover in (placed_tmp, staging):
+            if leftover and os.path.exists(leftover):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+        if "ffprobe" in str(exc):
+            plain, raw = plain_unreadable_reason(exc)
+            return {"path": path, "ok": False, "reason": plain,
+                    "technical_detail": f"Repair failed: {raw}"}
+        return {"path": path, "ok": False,
+                "reason": f"Repair failed: {exc}"}
+    finally:
+        # The scan's temp copy is consumed (moved or retagged
+        # from); remove it when it is still sitting there.
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+    # The title read-back at the destination already passed
+    # inside the try (a failure there rolled the original
+    # back); this is just the applied-kinds record.
+    applied: list[str] = []
+    if retag_title is not None:
+        applied.append("title")
+    if new_album is not None:
+        applied.append("album")
+    if new_artist is not None or new_artist_sort is not None:
+        applied.append("author")
+    if new_genre is not None:
+        applied.append("genre")
+    if new_album_sort is not None:
+        applied.append("albumsort")
+    if final != path:
+        applied.append("move")
+    if log is not None:
+        log("build", "INFO",
+            f"Salvaged repair placed for {path} "
+            f"({', '.join(applied) or 'repair only'}) -> {final}; "
+            f"original moved to Processed")
+    return {"path": path, "ok": True, "applied": applied,
+            "destination": final}
 
 
 def apply_row(row: dict, output_dir: str, temp_dir: str,
@@ -1325,14 +1676,16 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
     row carrying "combine_paths" is not a single book at all:
     it is a parts group, dispatched to combine_parts before any
     of the single-book re-validation (``processed_dir`` names
-    where the parts go afterwards). An .mp3 source is always
-    retagged, even for a move-only fix: the retag writes .m4b
-    staging, so a fixed .mp3 lands as .m4b, never as an .mp3
-    filename holding an .m4b stream.
+    where the parts go afterwards). A converting source (.mp3 or
+    .opus) is always retagged, even for a move-only fix: the
+    retag writes .m4b staging, so a fixed file lands as .m4b,
+    never as an .mp3/.opus filename holding an .m4b stream.
 
     Returns {"path", "ok": True, "applied": [...],
     "destination": final_path} or {"path", "ok": False,
-    "reason": ...}.
+    "reason": ...} — a failure whose text carries a verbatim
+    ffprobe dump also carries "technical_detail" with the raw
+    text, and the reason is the plain wording instead.
     """
     if row.get("combine_paths"):
         return combine_parts(
@@ -1346,6 +1699,11 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
                      row.get("title") or "").lower()}},
             output_dir, temp_dir, processed_dir or "", log=log,
             allow_overwrite=allow_overwrite)
+    if row.get("salvaged"):
+        return _apply_salvaged_row(
+            row, output_dir, temp_dir, log=log,
+            allow_overwrite=allow_overwrite,
+            processed_dir=processed_dir)
     path = (row.get("path") or "")
     if not path or not _is_inside(output_dir, path):
         return {"path": path, "ok": False,
@@ -1406,11 +1764,13 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
                        or new_artist_sort is not None
                        or new_genre is not None
                        or new_album_sort is not None
-                       # An .mp3 with a move is retagged too: the
-                       # retag writes .m4b staging, so the fixed
-                       # file lands as .m4b — a plain move would
-                       # leave an .m4b stream in an .mp3 name.
-                       or (os.path.splitext(path)[1].lower() == ".mp3"
+                       # A converting file (.mp3 or .opus) with a
+                       # move is retagged too: the retag writes
+                       # .m4b staging, so the fixed file lands as
+                       # .m4b — a plain move would leave an .m4b
+                       # stream in an .mp3/.opus name.
+                       or (os.path.splitext(path)[1].lower()
+                           in (".mp3", ".opus")
                            and final != path))
         if needs_retag:
             os.makedirs(temp_dir, exist_ok=True)
@@ -1464,6 +1824,14 @@ def apply_row(row: dict, output_dir: str, temp_dir: str,
         if log is not None:
             log("build", "ERROR",
                 f"Batch update failed for {path}: {exc}")
+        # A failure whose text carries a verbatim ffprobe dump
+        # gets the plain wording + technical detail, like a
+        # skipped file; other failures are already one line and
+        # stay as they are.
+        if "ffprobe" in str(exc):
+            plain, raw = plain_unreadable_reason(exc)
+            return {"path": path, "ok": False, "reason": plain,
+                    "technical_detail": f"Apply failed: {raw}"}
         return {"path": path, "ok": False,
                 "reason": f"Apply failed: {exc}"}
     if log is not None:
@@ -1559,6 +1927,27 @@ def already_applied_kinds(row: dict, output_dir: str) -> list[str] | None:
         kinds.append("albumsort")
     if moved:
         kinds.append("move")
+    if row.get("salvaged"):
+        # A salvaged repair with no tag/folder fix proposes
+        # nothing else — but the repair itself is the fix, so an
+        # already-applied one must still report its kinds (which
+        # may be empty) instead of None. The final file must
+        # probe clean and carry the title the scan saw, and a
+        # moved original must be gone. (The tag comparisons
+        # above already ran against the final file; a corrupt
+        # original still in place reads no tags, so any proposed
+        # value would have returned None already.)
+        if moved and os.path.exists(path):
+            return None
+        try:
+            final_info = build_mod.probe(final)
+        except Exception:
+            return None
+        if final_info["duration"] <= 0:
+            return None
+        if (tags["title"] or "") != (row.get("current_title") or ""):
+            return None
+        return kinds
     if not kinds:
         return None
     return kinds
@@ -1671,8 +2060,26 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
     """
     collected = scan_output_dir(output_dir, lookup_fn,
                                 categories=categories,
-                                progress_fn=progress_fn)
+                                progress_fn=progress_fn,
+                                temp_dir=temp_dir,
+                                processed_dir=processed_dir)
     applied: list[dict] = []
+    problems: list[dict] = []
+    # Salvages are logged here so Logs keeps the record (file,
+    # what was patched) even if the row later needs approval.
+    if log is not None:
+        for proposal in collected["proposals"]:
+            salvaged = proposal.get("salvaged")
+            if not salvaged:
+                continue
+            log("batch-update", "INFO",
+                f"Salvaged {proposal.get('rel_path')}: repaired "
+                f"copy verifies, patches "
+                + ", ".join(f"@{off} {old}->{new}"
+                            for off, old, new
+                            in salvaged.get("patches") or []))
+    applied: list[dict] = []
+    problems: list[dict] = []
     problems: list[dict] = []
     # Proposals that will actually be auto-fixed, plus the
     # combine jobs that will actually run: the needs_approval
@@ -1687,6 +2094,13 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
                      and processed_ok)
     fix_done = 0
     for item in collected["skipped"]:
+        # The raw detail goes to the log (full errors live in
+        # Logs, not on main pages); the card shows the plain
+        # reason, the detail rides behind its toggle.
+        if log is not None:
+            log("batch-update", "ERROR",
+                f"Scan skipped unreadable file {item['path']}: "
+                f"{item.get('technical_detail') or item['reason']}")
         problems.append({
             "path": item["path"], "rel_path": item["rel_path"],
             "filename": item["filename"], "author": "",
@@ -1704,6 +2118,7 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             "flag_reason": item["reason"],
             "reason": item["reason"], "can_approve": False,
             "failed": True,
+            "technical_detail": item.get("technical_detail"),
             "reason_kinds": problem_reason_kinds(item["reason"]),
         })
     if counts_fn is not None:
@@ -1727,7 +2142,8 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
                           collected["already_fine"],
                           fix_total, fix_total - fix_done)
             continue
-        result = apply_row(proposal, output_dir, temp_dir, log=log)
+        result = apply_row(proposal, output_dir, temp_dir, log=log,
+                           processed_dir=processed_dir)
         if result.get("ok"):
             applied.append({**proposal, "applied": result["applied"],
                             "destination": result["destination"]})
@@ -1738,6 +2154,8 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             # the needs-approval problems.
             problems.append({**proposal, "reason": result["reason"],
                              "can_approve": False, "failed": True,
+                             "technical_detail": result.get(
+                                 "technical_detail"),
                              "reason_kinds": problem_reason_kinds(
                                  result["reason"])})
         # A fixable proposal has been processed either way —
@@ -1787,6 +2205,8 @@ def run_scan(output_dir: str, temp_dir: str, lookup_fn=None,
             # and an Approve tap retries the merge.
             problems.append({**proposal, "reason": result["reason"],
                              "can_approve": True,
+                             "technical_detail": result.get(
+                                 "technical_detail"),
                              "reason_kinds": problem_reason_kinds(
                                  result["reason"]),
                              "combine_paths": job["paths"],

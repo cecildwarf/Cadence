@@ -374,6 +374,311 @@ def probe_format_tags(path: str) -> dict:
     return {str(k): str(v) for k, v in tags.items() if v is not None}
 
 
+def probe_stream_tags(path: str) -> dict:
+    """The first tagged stream's tags via ffprobe (title, artist,
+    ...). Ogg/Opus files carry their tags on the stream (Vorbis
+    comments), not the format — format tags come back empty for
+    them, so the scan's tag reader fills its gaps from here.
+    Returns {} on any failure. The first audio stream with tags
+    wins; any tagged stream is the fallback."""
+    cmd = ["ffprobe", "-v", "error", "-show_entries",
+           "stream=index,codec_type:stream_tags",
+           "-of", "json", path]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+    streams = data.get("streams") or []
+    chosen = None
+    for stream in streams:
+        if stream.get("tags"):
+            if stream.get("codec_type") == "audio":
+                chosen = stream
+                break
+            if chosen is None:
+                chosen = stream
+    if chosen is None:
+        return {}
+    tags = chosen.get("tags") or {}
+    return {str(k): str(v) for k, v in tags.items() if v is not None}
+
+
+_TOP_LEVEL_TAGS = (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip")
+
+
+def _atom_header(f, offset: int, file_size: int):
+    """(size, tag) of the top-level atom at ``offset``, or None
+    when the header is implausible (unknown tag, size < 8, size
+    past end of file, size 0, or size 1 — a 64-bit largesize,
+    which this repair does not rewrite)."""
+    f.seek(offset)
+    hdr = f.read(8)
+    if len(hdr) < 8:
+        return None
+    size = int.from_bytes(hdr[0:4], "big")
+    tag = hdr[4:8]
+    if tag not in _TOP_LEVEL_TAGS:
+        return None
+    if size in (0, 1) or size < 8 or offset + size > file_size:
+        return None
+    return (size, tag)
+
+
+def _find_next_atom(f, start: int, file_size: int):
+    """First plausible (offset, size, tag) at or after ``start``.
+    A candidate counts only if its end is end-of-file or the
+    start of another plausible header — a lone tag byte pattern
+    inside audio data fails that test. Reads in 1MB chunks, so
+    a scan through a large mdat stays bounded in memory."""
+    CHUNK = 1024 * 1024
+    OVERLAP = 8
+    pos = start
+    tail = b""
+    while pos < file_size:
+        f.seek(pos)
+        chunk = f.read(CHUNK)
+        if not chunk:
+            break
+        data = tail + chunk
+        base = pos - len(tail)
+        i = 0
+        while True:
+            nxt = None
+            for tag in _TOP_LEVEL_TAGS:
+                j = data.find(tag, i)
+                if j != -1 and (nxt is None or j < nxt[0]):
+                    nxt = (j, tag)
+            if nxt is None:
+                break
+            j, tag = nxt
+            cand = base + j - 4
+            if cand >= start and j >= 4:
+                size = int.from_bytes(data[j - 4:j], "big")
+                if 8 <= size <= file_size - cand:
+                    end = cand + size
+                    if end == file_size or \
+                            _atom_header(f, end, file_size) is not None:
+                        return (cand, size, tag)
+            i = j + 1
+        tail = data[-OVERLAP:] if len(data) >= OVERLAP else data
+        pos += len(chunk)
+    return None
+
+
+def scan_top_level_atoms(path: str) -> dict:
+    """Lenient top-level MP4 atom walk, for files ffprobe cannot
+    open ("moov atom not found").
+
+    Walks atoms from offset 0 by their declared sizes. When a
+    header is implausible, the span from the last trusted atom
+    (or from the corrupt header itself, when its tag is known
+    but its size lies) to the next plausible atom is recorded
+    as corrupt — its size field is the lie that hides the
+    atoms after it. A size that jumps past a later atom is
+    caught the same way: the landing spot parses as garbage,
+    so the previous atom is popped and the span re-scanned.
+    Nested atoms (``meta`` inside moov, ...) are never treated
+    as top-level: only the walk and the forward scan from a
+    corrupt position name atoms.
+
+    Returns {"atoms": [(offset, size, tag)] trusted,
+    "corrupt": [(offset, length, tag)] spans whose size field is
+    untrustworthy (tag may be None when the span starts in
+    garbage), "moov": offset|None, "mdat": offset|None,
+    "file_size": n}. A corrupt span can BE the moov or the mdat
+    — only its size field lies, so moov/mdat presence counts
+    spans too."""
+    file_size = os.path.getsize(path)
+    atoms: list[tuple[int, int, bytes]] = []
+    corrupt: list[tuple[int, int, bytes | None]] = []
+    with open(path, "rb") as f:
+        offset = 0
+        while offset + 8 <= file_size:
+            hdr = _atom_header(f, offset, file_size)
+            if hdr is not None:
+                size, tag = hdr
+                atoms.append((offset, size, tag))
+                offset += size
+                continue
+            # Implausible header at offset. Known tag + bad size
+            # means the atom starting here is corrupt; garbage
+            # means a previous atom's size lied and we landed
+            # mid-atom — pop it and re-scan from its header.
+            f.seek(offset)
+            raw = f.read(8)
+            tag_here = raw[4:8] if len(raw) == 8 else b""
+            if tag_here in _TOP_LEVEL_TAGS or not atoms:
+                span_start = offset
+                span_tag: bytes | None = tag_here or None
+            else:
+                span_start = atoms.pop()[0]
+                f.seek(span_start)
+                span_raw = f.read(8)
+                span_tag = span_raw[4:8] \
+                    if len(span_raw) == 8 else None
+            nxt = _find_next_atom(f, span_start + 8, file_size)
+            if nxt is None:
+                corrupt.append((span_start, file_size - span_start,
+                                span_tag))
+                break
+            n_off, n_size, n_tag = nxt
+            corrupt.append((span_start, n_off - span_start, span_tag))
+            atoms.append((n_off, n_size, n_tag))
+            offset = n_off + n_size
+    moov_off = next((o for o, _s, t in atoms if t == b"moov"), None)
+    if moov_off is None:
+        moov_off = next((o for o, _l, t in corrupt
+                         if t == b"moov"), None)
+    mdat_off = next((o for o, _s, t in atoms if t == b"mdat"), None)
+    if mdat_off is None:
+        mdat_off = next((o for o, _l, t in corrupt
+                         if t == b"mdat"), None)
+    return {
+        "atoms": atoms,
+        "corrupt": corrupt,
+        "moov": moov_off,
+        "mdat": mdat_off,
+        "file_size": file_size,
+    }
+
+
+def repair_atom_sizes(src: str, dest: str,
+                      corrupt: list[tuple[int, int, bytes | None]]) -> None:
+    """Copy ``src`` to ``dest``, patching each corrupt span's
+    4-byte size field to the span's length. Sizes only — atoms
+    are never removed, reordered or shifted, so the moov chunk
+    offsets still point at the right bytes. The original is
+    never touched; the copy is patched in place. A span shorter
+    than 8 bytes, longer than a 32-bit size, or whose size field
+    reads 1 (64-bit largesize) refuses — patching those would
+    leave stray bytes in a payload."""
+    import shutil
+    shutil.copyfile(src, dest)
+    with open(dest, "r+b") as f:
+        for offset, length, _tag in corrupt:
+            if length < 8 or length > 0xFFFFFFFF:
+                raise BuildError(
+                    f"Cannot repair atom at offset {offset}: "
+                    f"span length {length} is not a 32-bit atom size")
+            f.seek(offset)
+            if int.from_bytes(f.read(4), "big") == 1:
+                raise BuildError(
+                    f"Cannot repair atom at offset {offset}: it "
+                    f"uses a 64-bit size")
+            f.seek(offset)
+            f.write(length.to_bytes(4, "big"))
+
+
+def _decode_span(path: str, start: float, length: float,
+                 label: str) -> None:
+    """Decode one span of the file; raises BuildError when ffmpeg
+    cannot decode it. A flood of decode errors (systematically
+    wrong audio, e.g. chunk offsets pointing at the wrong bytes)
+    fails too — more than a few error lines in a span is not a
+    playable file, even if ffmpeg still exits 0."""
+    cmd = ["ffmpeg", "-v", "error", "-nostdin",
+           "-ss", str(start), "-i", path,
+           "-t", str(length), "-vn", "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=300)
+    except FileNotFoundError as exc:
+        raise BuildError(f"ffmpeg not found on this system: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise BuildError(
+            f"decode check timed out at the {label} of {path}") from exc
+    stderr = proc.stderr or ""
+    errors = sum(1 for line in stderr.splitlines()
+                 if "error" in line.lower())
+    if proc.returncode != 0 or errors > 10:
+        raise BuildError(
+            f"Decode check failed at the {label} of {path} "
+            f"(exit {proc.returncode}, {errors} error lines): "
+            f"{stderr.strip()[-500:]}")
+
+
+def verify_playable(path: str) -> dict:
+    """Probe + decode the head and the tail of the file (first
+    60s and last 60s via seek — the beginning-and-end check).
+    Returns the probe info. Raises BuildError on any failure.
+    A short file decodes once, head only."""
+    info = probe(path)
+    duration = info["duration"]
+    if duration <= 0:
+        raise BuildError(f"Refusing to trust zero duration for {path}")
+    _decode_span(path, 0.0, min(60.0, duration), "start")
+    if duration > 60:
+        _decode_span(path, duration - 60.0, 60.0, "end")
+    return info
+
+
+def salvage_moov(src: str, temp_dir: str, log=None) -> dict | None:
+    """Try to salvage an .m4b whose probe failed with a missing
+    moov. Returns None when there is nothing to salvage (no
+    moov, no mdat, a clean atom walk — the failure is inside
+    moov or elsewhere — or the repair does not verify). Else
+    {"temp_path", "patches": [(offset, old_size, new_size)],
+    "duration"}. The original is never touched: the repair is a
+    copy in ``temp_dir`` with only corrupt size fields patched,
+    verified by probe + head/tail decode before it is returned.
+    A file that is genuinely moov-less (truncated download) has
+    no repair — None, and the caller keeps the plain damaged
+    card."""
+    def _log(stage, level, msg, **kw):
+        if log is not None:
+            log(stage, level, msg, **kw)
+
+    scan = scan_top_level_atoms(src)
+    if scan["moov"] is None or scan["mdat"] is None:
+        return None
+    if not scan["corrupt"]:
+        return None
+    os.makedirs(temp_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="batch-salvage-", suffix=".m4b",
+                               dir=temp_dir)
+    os.close(fd)
+    try:
+        patches = []
+        with open(src, "rb") as f:
+            for offset, length, _tag in scan["corrupt"]:
+                f.seek(offset)
+                old = int.from_bytes(f.read(4), "big")
+                patches.append((offset, old, length))
+        repair_atom_sizes(src, tmp, scan["corrupt"])
+        info = verify_playable(tmp)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None
+    _log("build", "INFO",
+         f"Salvaged {os.path.basename(src)}: patched "
+         + ", ".join(
+             f"{_tag_at(src, off).decode(errors='replace')}@{off} "
+             f"{old}->{new}"
+             for off, old, new in patches)
+         + f"; repaired copy verifies ({info['duration']:.1f}s)")
+    return {"temp_path": tmp, "patches": patches,
+            "duration": info["duration"]}
+
+
+def _tag_at(path: str, offset: int) -> bytes:
+    """The 4 tag bytes at ``offset`` (best effort)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset + 4)
+            return f.read(4)
+    except OSError:
+        return b"????"
+
+
 def write_ffmetadata(chapters: list[dict], path: str,
                      metadata: dict | None = None) -> None:
     """Write an ffmetadata file: one [CHAPTER] per entry, plus the
@@ -509,7 +814,10 @@ def rewrite_title_tag(src: str, title: str, dest: str,
     (``soaa``) and series atoms (grouping, SERIES, SERIES-PART),
     when present and not overridden here, are carried over as-is:
     ffmpeg's stream copy drops sort atoms, so without this the
-    retag would silently wipe them. ``dest`` is a
+    retag would silently wipe them. The source's Album Artist
+    and Genre are likewise carried over explicitly — an .opus
+    source keeps them only as stream tags, which ffmpeg does not
+    promote to the output's global tags. ``dest`` is a
     staging path in the temp folder — the caller moves it into
     place with move_file() once this returns. The rewrite is
     verified before it is trusted: the duration must be unchanged
@@ -528,7 +836,12 @@ def rewrite_title_tag(src: str, title: str, dest: str,
     os.makedirs(temp_dir, exist_ok=True)
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     before = probe(src)
-    before_tags = probe_format_tags(src)
+    # Opus (and some MP3) sources carry their tags on the audio
+    # stream, not as format tags — ffmpeg does not promote stream
+    # tags to the output's global tags, so without an explicit
+    # carry-over the retag would silently drop Album Artist and
+    # Genre. Format tags win on collision, as in _tags.
+    before_tags = {**probe_stream_tags(src), **probe_format_tags(src)}
     # The source's own sort/series atoms, carried over: the stream
     # copy below drops them, so they have to be re-applied, or the
     # retag would silently wipe them. A new series value wins over
@@ -546,10 +859,21 @@ def rewrite_title_tag(src: str, title: str, dest: str,
            "-c", "copy",
            "-metadata", f"title={title}",
            "-metadata", f"album={title}"]
-    if artist is not None:
-        cmd += ["-metadata", f"album_artist={artist}"]
-    if genre is not None:
-        cmd += ["-metadata", f"genre={genre}"]
+    # The source's Album Artist / Genre ride along unless the
+    # caller overrides them: an explicit -metadata flag is the
+    # only thing that carries them over from a stream-tagged
+    # source (see before_tags above), and it is a no-op for a
+    # format-tagged source, whose tags ffmpeg would copy anyway.
+    effective_artist = artist
+    if effective_artist is None:
+        effective_artist = (before_tags.get("album_artist") or "").strip() or None
+    if effective_artist is not None:
+        cmd += ["-metadata", f"album_artist={effective_artist}"]
+    effective_genre = genre
+    if effective_genre is None:
+        effective_genre = (before_tags.get("genre") or "").strip() or None
+    if effective_genre is not None:
+        cmd += ["-metadata", f"genre={effective_genre}"]
     cmd += ["-f", "mp4", dest]
     _log("build", "INFO",
          f"Retagging title on {os.path.basename(src)} to {title!r} "
@@ -590,24 +914,24 @@ def rewrite_title_tag(src: str, title: str, dest: str,
         raise BuildError(
             f"Album rewrite did not stick on {dest} (tag reads "
             f"{(got.get('album') or '')!r}, expected {title!r})")
-    if artist is not None and \
-            (got.get("album_artist") or "").strip() != artist:
+    if effective_artist is not None and \
+            (got.get("album_artist") or "").strip() != effective_artist:
         try:
             os.remove(dest)
         except OSError:
             pass
         raise BuildError(
             f"Album Artist rewrite did not stick on {dest} (tag reads "
-            f"{(got.get('album_artist') or '')!r}, expected {artist!r})")
-    if genre is not None and \
-            (got.get("genre") or "").strip() != genre:
+            f"{(got.get('album_artist') or '')!r}, expected {effective_artist!r})")
+    if effective_genre is not None and \
+            (got.get("genre") or "").strip() != effective_genre:
         try:
             os.remove(dest)
         except OSError:
             pass
         raise BuildError(
             f"Genre rewrite did not stick on {dest} (tag reads "
-            f"{(got.get('genre') or '')!r}, expected {genre!r})")
+            f"{(got.get('genre') or '')!r}, expected {effective_genre!r})")
     if effective:
         try:
             _write_sort_atoms(dest, effective)

@@ -1203,6 +1203,24 @@
       ? "Hide fixed details"
       : "Show fixed details (" + batchAppliedCount + ")";
   }
+  function batchTechDetailHtml(p) {
+    // Raw tool output behind a toggle — the card says what to
+    // do in plain words; the ffprobe dump is there if he wants
+    // it. Only present when the server split the reason.
+    if (!p.technical_detail) return "";
+    return "<button type='button' class='secondary tech-toggle'>Show technical details</button>"
+      + "<pre class='log tech-detail hidden'>" + esc(p.technical_detail) + "</pre>";
+  }
+  function batchWireTechToggle(li) {
+    const btn = li.querySelector(".tech-toggle");
+    if (!btn) return;
+    btn.addEventListener("click", () => {
+      const detail = li.querySelector(".tech-detail");
+      if (!detail) return;
+      const hidden = detail.classList.toggle("hidden");
+      btn.textContent = hidden ? "Show technical details" : "Hide technical details";
+    });
+  }
   function renderBatchResults(data) {
     const msg = $("batch-msg");
     const appliedList = $("batch-applied-list"), problemsList = $("batch-problems-list");
@@ -1244,6 +1262,7 @@
       li.innerHTML = "<span class='filename'>" + esc(p.title) + "</span>"
         + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
         + "<div class='banner warn'><strong>Why:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
+        + batchTechDetailHtml(p)
         + "<div class='meta-line'>Approve moves and retags only this book. The other books in this folder stay where they are.</div>"
         + "<div class='row approval-actions'><button class='approve-btn' data-approve='1'>✓ Approve fix</button>"
         + "<button class='skip-btn' data-deny='1'>✕ Skip</button></div>"
@@ -1288,6 +1307,7 @@
         batchRenderSummary();
         li.remove();
       });
+      batchWireTechToggle(li);
       problemsList.appendChild(li);
     });
     // Failed applies: flagged with the reason, no buttons — the
@@ -1300,7 +1320,9 @@
       li.className = "jobrow";
       li.innerHTML = "<span class='filename'>" + esc(p.title) + "</span>"
         + "<div class='meta-line'>" + esc(p.author || "(unknown author)") + " · " + esc(p.rel_path) + "</div>"
-        + "<div class='banner warn'><strong>Couldn't fix:</strong> " + esc(p.reason || "Unknown problem.") + "</div>";
+        + "<div class='banner warn'><strong>Couldn't fix:</strong> " + esc(p.reason || "Unknown problem.") + "</div>"
+        + batchTechDetailHtml(p);
+      batchWireTechToggle(li);
       failedList.appendChild(li);
     });
     renderSplits(data.author_splits || [], data.author_split_note || "");

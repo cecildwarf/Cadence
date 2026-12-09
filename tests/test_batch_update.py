@@ -451,7 +451,8 @@ def test_unreadable_flagged_without_approve(client, monkeypatch):
     assert len(data["problems"]) == 1
     problem = data["problems"][0]
     assert problem["rel_path"] == "Ann Author/Bad/Bad.m4b"
-    assert "Unreadable" in problem["reason"]
+    assert problem["reason"] == batch_mod._DAMAGED_PLAIN
+    assert "Unreadable" in (problem.get("technical_detail") or "")
     assert problem["can_approve"] is False
 
 

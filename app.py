@@ -2855,6 +2855,13 @@ def _get_batch_scan_state() -> dict:
         # record is never rewritten here; this mutates the copy
         # loaded from disk, and nothing below saves it back.
         batch_mod.refresh_problem_folder_counts(state.get("problems"))
+        # Same served-only treatment for failed problems saved
+        # before the plain unreadable wording: a raw probe dump
+        # saved as the reason is split into the plain reason +
+        # technical detail, so those cards read plainly without
+        # waiting for a re-scan.
+        for problem in state.get("problems") or []:
+            batch_mod.split_legacy_unreadable_reason(problem)
         return state
 
 

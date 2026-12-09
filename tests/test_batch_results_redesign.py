@@ -184,7 +184,8 @@ def test_summarize_results_breakdown():
                    "(410.5s -> 249.0s) — refusing to trust "
                    "/app/data/temp/batch-retitle-x.m4b",
          "can_approve": False, "failed": True},
-        {"reason": "Unreadable: not an m4b",
+        {"reason": batch_mod._DAMAGED_PLAIN,
+         "technical_detail": "Unreadable: not an m4b",
          "can_approve": False, "failed": True},
     ]
     summary = batch_mod.summarize_results(applied, problems, 5,
