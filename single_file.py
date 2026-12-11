@@ -263,7 +263,11 @@ def _confidence_issues(lookup: dict, embedded: dict,
     """
     issues: list[str] = []
     found_title = (lookup.get("title") or "").strip()
-    found_author = (lookup.get("author") or "").strip()
+    # Every author the search returned, not just the first: any
+    # overlap with the file's authors is agreement, and the kept
+    # author is the match alone (see validate_single_file).
+    found_authors = meta_mod.record_author_names(lookup)
+    found_author = ", ".join(found_authors)
     found = f"'{found_title}'" + (f" by {found_author}"
                                    if found_author else "")
 
@@ -292,16 +296,19 @@ def _confidence_issues(lookup: dict, embedded: dict,
 
     embedded_author = (embedded.get("author") or "").strip()
     guess_author = (guess.get("author") or "").strip()
-    if embedded_author and found_author and \
-            not meta_mod.author_names_agree(embedded_author,
-                                            found_author):
+    # Any overlap agrees: tags naming two authors match a search
+    # returning one of them (and vice versa). No overlap at all
+    # is still a disagreement worth a human's eyes.
+    if embedded_author and found_authors and \
+            meta_mod.matching_author(embedded_author,
+                                     found_authors) is None:
         issues.append(
             f"Search found {found}, but the file's tags say "
             f"author '{embedded_author}' — check it's the right "
             f"book before queueing.")
-    elif guess_author and found_author and \
-            not meta_mod.author_names_agree(guess_author,
-                                            found_author) and \
+    elif guess_author and found_authors and \
+            meta_mod.matching_author(guess_author,
+                                     found_authors) is None and \
             (title_score is None or title_score < 0.98):
         issues.append(
             f"Search found {found}, but the filename says author "
@@ -405,9 +412,25 @@ def validate_single_file(path: str, audnexus_url: str = "") -> dict:
         if not title:
             title = lookup.get("title") or ""
             title_source = lookup_source
-        if not author:
-            author = lookup.get("author") or ""
-            author_source = lookup_source
+        # Exactly one author survives an accepted lookup (Plex
+        # groups a multi-author string as its own author): the
+        # returned author matching the file's tag/guess, extras
+        # on both sides discarded; with no existing author, the
+        # first returned. Catalog spelling of the match is kept.
+        returned_authors = meta_mod.record_author_names(lookup)
+        kept_author = meta_mod.choose_single_author(
+            embedded["author"] or guess.get("author", ""),
+            returned_authors)
+        if kept_author:
+            if author and kept_author.lower() == author.lower():
+                author = kept_author
+            else:
+                # New author, a discarded co-author, or catalog
+                # spelling replacing the tag's: the finished file
+                # must be built to stamp the single kept name, so
+                # this is no longer a direct-place candidate.
+                author = kept_author
+                author_source = lookup_source
     if not title:
         title = guess.get("title") or os.path.splitext(base)[0]
         title_source = "filename-guess"
@@ -416,6 +439,8 @@ def validate_single_file(path: str, audnexus_url: str = "") -> dict:
         author_source = "filename-guess"
 
     metadata = {"title": title, "author": author,
+                "authors": author,
+                "author_list": meta_mod.split_author_names(author),
                 "narrator": embedded["narrator"] or "",
                 "series": embedded.get("series") or "",
                 "series_position": embedded.get("series_position") or "",
@@ -430,10 +455,11 @@ def validate_single_file(path: str, audnexus_url: str = "") -> dict:
     if lookup:
         # An accepted lookup fills the fields the file does not
         # carry itself — narrator, series, cover, chapters,
-        # runtime. The file's own title/author/series win where
-        # it has them (they are what Plex reads out of the file,
-        # and the confidence check above has verified the found
-        # record agrees with them).
+        # runtime. The file's own title/series win where it has
+        # them (they are what Plex reads out of the file, and the
+        # confidence check above has verified the found record
+        # agrees with them); the author is the single kept name
+        # chosen above.
         for key in ("series", "series_position",
                     "genre", "year", "description", "cover_url",
                     "chapters", "runtime_seconds", "runtime_minutes"):

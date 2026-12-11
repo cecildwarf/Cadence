@@ -110,6 +110,22 @@ def _all_names(items) -> str:
     return ", ".join(n for n in names if n)
 
 
+def _names_list(items) -> list[str]:
+    """Structured author/narrator names, order preserved.
+
+    The joined ``authors`` string is kept for display/back-compat,
+    but a comma-joined string cannot tell "Last, First" (one
+    person) from a list of people — the list can.
+    """
+    names = []
+    for it in items or []:
+        name = it.get("name", "") if isinstance(it, dict) else str(it)
+        name = " ".join(str(name or "").split()).strip()
+        if name:
+            names.append(name)
+    return names
+
+
 def _runtime_seconds(book: dict) -> float | None:
     """Expected total runtime in seconds, from whatever audnexus
     field carries it. The book endpoint reports ``runtimeLengthMin``
@@ -333,6 +349,7 @@ def normalise(book: dict) -> dict:
         "subtitle": book.get("subtitle", ""),
         "author": _first_name(book.get("authors")),
         "authors": _all_names(book.get("authors")),
+        "author_list": _names_list(book.get("authors")),
         "narrator": _first_name(book.get("narrators")),
         "narrators": _all_names(book.get("narrators")),
         "series": series_name,
@@ -713,6 +730,74 @@ def _title_variants(title: str) -> list[str]:
     return variants
 
 
+# Words that carry no book identity. A match built only on these
+# (plus one shared topical word) is not a match: "Christmas is for
+# Children" vs "Santa Claus Is Coming to Town!: Christmas Stories
+# for Kids + Christmas Jokes" scored 0.63 on character ratio alone
+# — shared "christmas ... for ..." subsequence — and auto-queued
+# the wrong book (2026-12-11). Distinctive-token evidence caps it.
+_TITLE_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been",
+    "for", "of", "to", "in", "on", "at", "by", "with", "and", "or",
+    "as", "from", "into", "over", "under", "after", "before",
+    "between", "through", "about", "against", "within", "without",
+    "upon", "per", "via", "unabridged", "abridged", "edition",
+    "novel", "audiobook",
+}
+
+
+def _distinctive_tokens(text: str) -> list[str]:
+    return [t for t in text.split() if t not in _TITLE_STOPWORDS]
+
+
+def _tokens_match(token_a: str, token_b: str) -> bool:
+    """Same word, a truncation of it, or a near-typo of it.
+
+    Audible filenames truncate the last title word ("100 Poems
+    Every Chil", "Emotional Intelligen"), so a prefix of at least
+    four letters counts; a high character ratio covers typos
+    ("Poter"/"Potter"). Synonyms do not count: "children" is not
+    "kids", and that difference is exactly what must flag.
+    """
+    if token_a == token_b:
+        return True
+    short, long = sorted((token_a, token_b), key=len)
+    if len(short) >= 4 and long.startswith(short):
+        return True
+    return len(short) >= 4 and \
+        difflib.SequenceMatcher(None, token_a, token_b).ratio() >= 0.85
+
+
+def _distinctive_token_f1(query: str, candidate: str) -> float:
+    """F1 over distinctive tokens, truncation/typo-aware.
+
+    1.0 when both titles carry the same distinctive words;
+    drops fast when only generic/topical words are shared.
+    """
+    q_tokens = _distinctive_tokens(query)
+    c_tokens = _distinctive_tokens(candidate)
+    if not q_tokens or not c_tokens:
+        return 0.0
+    pairs = []
+    for i, q in enumerate(q_tokens):
+        for j, c in enumerate(c_tokens):
+            if _tokens_match(q, c):
+                similarity = 1.0 if q == c else \
+                    difflib.SequenceMatcher(None, q, c).ratio()
+                pairs.append((similarity, i, j))
+    pairs.sort(reverse=True)
+    used_q, used_c, matched = set(), set(), 0
+    for _similarity, i, j in pairs:
+        if i in used_q or j in used_c:
+            continue
+        used_q.add(i)
+        used_c.add(j)
+        matched += 1
+    if not matched:
+        return 0.0
+    return 2 * matched / (len(q_tokens) + len(c_tokens))
+
+
 def _apple_title_score(query_title: str, candidate_title: str) -> float:
     best = 0.0
     for query in _title_variants(query_title):
@@ -731,17 +816,35 @@ def _apple_title_score(query_title: str, candidate_title: str) -> float:
                 elif q_tokens < c_tokens and overlap == len(q_tokens):
                     # Extra candidate words are only safe when they
                     # are generic packaging. "Title Returns" is a
-                    # different book, not a subtitle variant.
+                    # different book, not a subtitle variant — and
+                    # the character ratio must not override that:
+                    # a sequel suffix caps the score at plain
+                    # containment instead of riding the ratio up.
                     extra = c_tokens - q_tokens
                     generic = {"a", "an", "the", "novel", "audiobook",
                                "unabridged", "abridged", "edition"}
-                    containment = (0.94 if extra <= generic else
-                                   overlap / max(len(q_tokens),
-                                                 len(c_tokens)))
+                    if extra <= generic:
+                        containment = 0.94
+                    else:
+                        best = max(best, overlap / max(len(q_tokens),
+                                                       len(c_tokens)))
+                        continue
                 else:
                     containment = overlap / max(len(q_tokens),
                                                 len(c_tokens))
-            best = max(best, ratio, containment)
+            score = max(ratio, containment)
+            # Shared generic words must not carry a match. When
+            # neither title contains the other, cap the score by
+            # distinctive-token evidence: a truncated Audible
+            # filename ("100 Poems Every Chil" -> "...Child -and
+            # adult- Should Know", token F1 0.73) keeps its ratio
+            # score, while a topical-word collision ("Christmas
+            # is for Children" vs the Santa Claus collection,
+            # token F1 0.29) drops below every threshold.
+            if not (q_tokens <= c_tokens or c_tokens <= q_tokens):
+                score = min(score,
+                            _distinctive_token_f1(query, candidate))
+            best = max(best, score)
     return best
 
 
@@ -786,12 +889,127 @@ def title_match_score(title_a: str, title_b: str) -> float:
     return _apple_title_score(title_a, title_b)
 
 
+def split_author_names(value) -> list[str]:
+    """Individual author names from a tag/catalog author value.
+
+    Separators in the wild: ", ", "; ", " & ", " and ". The trap
+    is sort form — "Smith, John" is ONE author, not two — so a
+    comma chunk is only split into a list when every segment is
+    a full name ("Richard Pink, Roxanne Emery"), or paired up
+    sort-form style ("Smith, John, Doe, Jane" -> two authors).
+    A structured list (audnexus ``author_list``) is taken as-is:
+    its items are already individual people.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        names = []
+        for item in value:
+            name = item.get("name", "") if isinstance(item, dict) \
+                else str(item or "")
+            name = " ".join(name.split()).strip()
+            if name:
+                names.append(name)
+        return names
+    text = " ".join(str(value).split()).strip()
+    if not text:
+        return []
+    names = []
+    for chunk in re.split(r"\s*(?:;|&|\band\b)\s*", text,
+                          flags=re.IGNORECASE):
+        chunk = chunk.strip(" ,")
+        if not chunk:
+            continue
+        segments = [s.strip() for s in chunk.split(",") if s.strip()]
+        if len(segments) <= 1:
+            names.append(chunk)
+            continue
+        if all(len(s.split()) >= 2 for s in segments):
+            # Every segment is a full name: a genuine list.
+            names.extend(segments)
+            continue
+        if len(segments) == 2:
+            # "Last, First" (or "Last, First Middle"): one person.
+            names.append(chunk)
+            continue
+        # Mixed shapes: pair sort-form segments greedily
+        # ("Smith, John, Doe, Jane" / "Lear, Edward, Carroll,
+        # Lewis, Stevenson, Robert Louis").
+        i = 0
+        while i < len(segments):
+            segment = segments[i]
+            if i + 1 < len(segments) and (
+                    len(segment.split()) == 1
+                    or len(segments[i + 1].split()) == 1):
+                names.append(f"{segment}, {segments[i + 1]}")
+                i += 2
+            else:
+                names.append(segment)
+                i += 1
+    return names
+
+
+def record_author_names(record: dict) -> list[str]:
+    """Author names a lookup record returned, in catalog order.
+
+    Prefers the structured ``author_list``; falls back to
+    splitting the joined ``authors`` string, then ``author``.
+    """
+    if not record:
+        return []
+    names = split_author_names(record.get("author_list"))
+    if names:
+        return names
+    names = split_author_names(record.get("authors"))
+    if names:
+        return names
+    return split_author_names(record.get("author"))
+
+
+def matching_author(existing, returned_names) -> str | None:
+    """The returned author that matches an existing author value.
+
+    Any overlap is agreement: tags naming
+    "Richard Pink, Roxanne Emery" agree with a search returning
+    just "Richard Pink", and a search returning three authors
+    agrees with tags naming the second. Returns the matched
+    name in catalog spelling, or None when nothing overlaps
+    (or there is no existing author to match against).
+    """
+    existing_names = split_author_names(existing)
+    if not existing_names:
+        return None
+    for returned in split_author_names(returned_names):
+        for name in existing_names:
+            if _apple_author_agrees(name, returned):
+                return returned
+    return None
+
+
+def choose_single_author(existing, returned_names) -> str:
+    """The one author to keep from a lookup, or "" if none returned.
+
+    Plex groups a multi-author string as its own author entity,
+    so exactly one name survives: the one matching the existing
+    tag when there is overlap, otherwise the first returned.
+    """
+    names = split_author_names(returned_names)
+    if not names:
+        return ""
+    return matching_author(existing, names) or names[0]
+
+
 def author_names_agree(author_a: str, author_b: str) -> bool:
-    """True when two author strings plausibly name the same person
-    (initials and full names agree; a shared surname alone does
-    not). An empty first author agrees with anything — there is
-    no evidence to contradict."""
-    return _apple_author_agrees(author_a, author_b)
+    """True when two author values share at least one person.
+
+    Either side may name several authors; any overlap agrees
+    (initials and full names agree; a shared surname between two
+    full names does not). An empty first author agrees with
+    anything — there is no evidence to contradict.
+    """
+    if not split_author_names(author_a):
+        return True
+    return matching_author(author_a, author_b) is not None
 
 
 def series_names_agree(series_a: str, series_b: str) -> bool:
@@ -918,6 +1136,7 @@ def _normalise_apple(book: dict, edition: str = "audiobook") -> dict:
         "subtitle": "",
         "author": author,
         "authors": author,
+        "author_list": split_author_names(author),
         "narrator": narrator,
         "narrators": narrator,
         "series": series,
@@ -962,7 +1181,9 @@ def _search_apple_media(title: str, author: str, duration_sec: float,
         title_score = _apple_title_score(title, _apple_raw_title(raw))
         if title_score < 0.88:
             continue
-        if not _apple_author_agrees(author, candidate["author"]):
+        # Any overlap agrees: a multi-author tag matches a
+        # candidate naming one of them, and vice versa.
+        if not author_names_agree(author, candidate["author"]):
             continue
         runtime = candidate.get("runtime_seconds") or 0
         runtime_gap = 0.0

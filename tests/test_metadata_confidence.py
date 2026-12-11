@@ -483,6 +483,286 @@ def test_confidence_truncated_filename_guess_passes(tmp_path, monkeypatch):
     assert got["metadata"]["author"] == "Valeska Matti"
 
 
+# --- single author, always -----------------------------------------------------
+#
+# Plex groups a multi-author string as its own author entity, so
+# exactly one name survives a lookup: the returned author matching
+# the file's tag (any overlap is agreement), extras on both sides
+# discarded; no tag author keeps the first returned. No overlap
+# still routes to review.
+
+def test_author_overlap_tags_two_search_one_proceeds(tmp_path, monkeypatch):
+    # Dirty Laundry shape: tags name two authors, the search
+    # returns one of them. Flagged before; must not be now.
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path, title="Dirty Laundry",
+             author="Richard Pink, Roxanne Emery")
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(title="Dirty Laundry",
+                                author="Richard Pink"))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["author"] == "Richard Pink"
+    assert got["metadata"]["authors"] == "Richard Pink"
+    assert got["metadata"]["author_list"] == ["Richard Pink"]
+
+
+def test_author_overlap_tags_three_search_one_proceeds(
+        tmp_path, monkeypatch):
+    # Great Poems shape: three tagged authors, one returned.
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path, title="Great Poems for Children",
+             author="Edward Lear, Lewis Carroll, "
+                    "Robert Louis Stevenson")
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(title="Great Poems for Children",
+                                author="Edward Lear"))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["author"] == "Edward Lear"
+    assert got["metadata"]["author_list"] == ["Edward Lear"]
+
+
+def test_author_overlap_search_three_tags_one_proceeds(
+        tmp_path, monkeypatch):
+    # The match is the second returned author, not the first:
+    # the kept author is the match, not the head of the list.
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path)  # Ann Author
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(
+            author="Bob Writer",
+            authors="Bob Writer, Ann Author, Cat Scribe",
+            author_list=["Bob Writer", "Ann Author", "Cat Scribe"]))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["author"] == "Ann Author"
+    assert got["metadata"]["author_list"] == ["Ann Author"]
+
+
+def test_author_no_overlap_search_multiple_reviews(tmp_path, monkeypatch):
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path)  # Ann Author
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(
+            author="Bob Writer",
+            authors="Bob Writer, Cat Scribe",
+            author_list=["Bob Writer", "Cat Scribe"]))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "review"
+    assert any("Bob Writer" in i and "Ann Author" in i
+               for i in got["issues"])
+    assert got["metadata"]["author"] == "Ann Author"
+    assert got["metadata"]["lookup_status"] == "rejected"
+
+
+def test_author_no_tag_keeps_first_returned(tmp_path, monkeypatch):
+    path = tmp_path / "The Tagged Book.mp3"
+    _tone(path)
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(
+            author="Bob Writer",
+            authors="Bob Writer, Ann Author",
+            author_list=["Bob Writer", "Ann Author"]))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["author"] == "Bob Writer"
+    assert got["metadata"]["author_list"] == ["Bob Writer"]
+
+
+def test_author_sort_form_is_one_person(tmp_path, monkeypatch):
+    assert meta_mod.split_author_names("Smith, John") == ["Smith, John"]
+    assert meta_mod.split_author_names(
+        "Richard Pink, Roxanne Emery") == \
+        ["Richard Pink", "Roxanne Emery"]
+    assert meta_mod.split_author_names(
+        "Smith, John, Doe, Jane") == ["Smith, John", "Doe, Jane"]
+    assert meta_mod.split_author_names(
+        "Ann Author & Bob Writer") == ["Ann Author", "Bob Writer"]
+    # A shared surname between two full names is not agreement.
+    assert not meta_mod.author_names_agree("Ann Author", "Bob Author")
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path, author="Author, Ann")
+    monkeypatch.setattr(meta_mod, "search_best",
+                        lambda *a, **k: _record())
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["author"] == "Ann Author"
+
+
+def test_interactive_lookup_keeps_matched_author_only(client, monkeypatch):
+    c, job = client
+    monkeypatch.setattr(
+        meta_mod, "search_with_apple_fallback",
+        lambda *a, **k: _record(
+            title="Double or Nothing", author="Bob Writer",
+            authors="Bob Writer, Cindy Steel, Cat Scribe",
+            author_list=["Bob Writer", "Cindy Steel", "Cat Scribe"],
+            series="A Pride and Pranks Romance", series_position="2"))
+    resp = c.post(f"/api/jobs/{job['id']}/metadata", json={
+        "title": "Double or Nothing", "author": "Cindy Steel"})
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["metadata"]["author"] == "Cindy Steel"
+    assert body["metadata"]["authors"] == "Cindy Steel"
+    assert body["metadata"]["author_list"] == ["Cindy Steel"]
+
+
+# --- radical title change: the Christmas miss ----------------------------------
+#
+# "Christmas is for Children.mp3" (23m59s) matched "Santa Claus Is
+# Coming to Town!: Christmas Stories for Kids + Christmas Jokes"
+# (29m, inside the runtime guard) and auto-queued. The character
+# ratio scored 0.63 on the shared "christmas ... for ..."
+# subsequence — above the 0.55 filename-guess bar. Distinctive
+# tokens tell the truth: only "christmas" is shared, "children"
+# is not "kids" (token F1 0.29), so the score is capped there.
+
+_SANTA = "Santa Claus Is Coming to Town!: Christmas Stories " \
+         "for Kids + Christmas Jokes"
+
+
+def test_christmas_title_score_below_every_threshold():
+    score = meta_mod.title_match_score("Christmas is for Children",
+                                       _SANTA)
+    assert score < single_mod.GUESS_TITLE_MIN_SCORE
+    assert score < single_mod.EMBEDDED_TITLE_MIN_SCORE
+
+
+def test_christmas_embedded_title_routes_to_review(tmp_path, monkeypatch):
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path, title="Christmas is for Children",
+             author="Arnie Lightning")
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(title=_SANTA,
+                                author="Arnie Lightning"))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "review"
+    assert any("Santa Claus" in i
+               and "Christmas is for Children" in i
+               for i in got["issues"])
+    assert got["metadata"]["title"] == "Christmas is for Children"
+    assert got["metadata"]["lookup_status"] == "rejected"
+
+
+def test_christmas_filename_guess_routes_to_review(tmp_path, monkeypatch):
+    # The live case: no tags, the filename is the only evidence.
+    path = tmp_path / "Christmas is for Children.mp3"
+    _tone(path)
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(title=_SANTA,
+                                author="Arnie Lightning"))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "review"
+    assert any("Santa Claus" in i
+               and "Christmas is for Children" in i
+               for i in got["issues"])
+    assert got["metadata"]["title"] == "Christmas is for Children"
+    assert got["metadata"]["lookup_status"] == "rejected"
+
+
+def test_title_packaging_and_truncation_scores_still_pass():
+    # The tightening must not false-fire on packaging or on
+    # Audible's truncated filename titles.
+    assert meta_mod.title_match_score(
+        "Emotional Intelligen",
+        "Emotional Intelligence: Why It Can Matter More Than IQ") \
+        >= single_mod.GUESS_TITLE_MIN_SCORE
+    assert meta_mod.title_match_score(
+        "100 Poems Every Chil",
+        "100 Poems Every Child -and adult- Should Know") \
+        >= single_mod.GUESS_TITLE_MIN_SCORE
+    assert meta_mod.title_match_score(
+        "Double or Nothing",
+        "Double or Nothing: A Pride and Pranks Romance") == 1.0
+    assert meta_mod.title_match_score(
+        "[2] Double or Nothing", "Double or Nothing") == 1.0
+    assert meta_mod.title_match_score(
+        "Double or Nothing", "Double or Nothing (Unabridged)") == 1.0
+    # A sequel suffix is a different book, not packaging.
+    assert meta_mod.title_match_score(
+        "The Ember Gate", "The Ember Gate Returns") \
+        < single_mod.EMBEDDED_TITLE_MIN_SCORE
+
+
+def test_postscript_title_is_packaging_not_radical_change(
+        tmp_path, monkeypatch):
+    # Cecil's must-pass pair (2026-12-11): "Birth of the Beast -
+    # A Chrysalis Short Story" vs "Birth of the Beast", same
+    # author RinoZ, is the same book with a postscript appended
+    # after a separator — packaging, not a radical change, and
+    # not something to review. Both directions.
+    assert meta_mod.title_match_score(
+        "Birth of the Beast - A Chrysalis Short Story",
+        "Birth of the Beast") == 1.0
+    assert meta_mod.title_match_score(
+        "Birth of the Beast",
+        "Birth of the Beast - A Chrysalis Short Story") == 1.0
+    assert meta_mod.title_match_score(
+        "Birth of the Beast: A Chrysalis Short Story",
+        "Birth of the Beast") == 1.0
+
+    path = tmp_path / "book.mp3"
+    _tone(path)
+    _tag_mp3(path,
+             title="Birth of the Beast - A Chrysalis Short Story",
+             author="RinoZ")
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(title="Birth of the Beast",
+                                author="RinoZ"))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["lookup_status"] == "accepted"
+
+    path2 = tmp_path / "book2.mp3"
+    _tone(path2)
+    _tag_mp3(path2, title="Birth of the Beast", author="RinoZ")
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(
+            title="Birth of the Beast - A Chrysalis Short Story",
+            author="RinoZ"))
+    got = single_mod.validate_single_file(str(path2))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["lookup_status"] == "accepted"
+
+
+def test_truncated_guess_title_proceeds(tmp_path, monkeypatch):
+    path = tmp_path / "Emotional Intelligen.mp3"
+    _tone(path)
+    monkeypatch.setattr(
+        meta_mod, "search_best",
+        lambda *a, **k: _record(
+            title="Emotional Intelligence: Why It Can Matter "
+                  "More Than IQ",
+            author="Daniel Goleman"))
+    got = single_mod.validate_single_file(str(path))
+    assert got["route"] == "auto_queue"
+    assert got["issues"] == []
+    assert got["metadata"]["author"] == "Daniel Goleman"
+
+
 # --- build-time guard -----------------------------------------------------------
 
 def test_build_time_merge_never_overwrites_identity():
@@ -503,6 +783,28 @@ def test_build_time_merge_never_overwrites_identity():
     # Blanks still fill.
     assert merged["cover_url"] == "https://example.test/c.jpg"
     assert merged["chapters"] == [{"title": "One"}]
+
+
+def test_build_time_merge_single_author_shaping():
+    multi = _record(author="Bob Writer",
+                    authors="Bob Writer, Ann Author",
+                    author_list=["Bob Writer", "Ann Author"])
+    # Blank author fills with the first returned, alone.
+    merged = app_mod._merge_build_time_lookup(
+        {"title": "T", "author": ""}, multi)
+    assert merged["author"] == "Bob Writer"
+    assert merged["authors"] == "Bob Writer"
+    assert merged["author_list"] == ["Bob Writer"]
+    # A multi-author value collapses to the matching returned
+    # author; extras are discarded.
+    merged = app_mod._merge_build_time_lookup(
+        {"title": "T", "author": "Ann Author, Cat Scribe"}, multi)
+    assert merged["author"] == "Ann Author"
+    assert merged["author_list"] == ["Ann Author"]
+    # No overlap: the existing value is left exactly as it was.
+    merged = app_mod._merge_build_time_lookup(
+        {"title": "T", "author": "Zed Writer, Cat Scribe"}, multi)
+    assert merged["author"] == "Zed Writer, Cat Scribe"
 
 
 @pytest.mark.parametrize("source,status,allowed", [

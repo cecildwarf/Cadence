@@ -2182,6 +2182,21 @@ def job_metadata(job_id):
         else:
             raise ValueError("Give an ASIN or a title to look up — nothing supplied.")
         source = result.get("source") or "audnexus"
+        # Exactly one author survives a lookup (Plex groups a
+        # multi-author string as its own author): the returned
+        # author matching the author already on the job/field,
+        # extras discarded; no existing author keeps the first
+        # returned. Manual field edits stay authoritative — this
+        # only shapes what the search itself fills in.
+        returned_authors = meta_mod.record_author_names(result)
+        if returned_authors:
+            existing_author = author or \
+                (job.get("metadata") or {}).get("author") or ""
+            kept_author = meta_mod.choose_single_author(
+                existing_author, returned_authors)
+            result["author"] = kept_author
+            result["authors"] = kept_author
+            result["author_list"] = [kept_author]
         # The user asked for this record and sees it in the
         # fields: it is the accepted lookup from here on, and the
         # build-time stage must not second-guess it.
@@ -4207,9 +4222,33 @@ def _merge_build_time_lookup(meta: dict, result: dict) -> dict:
     (narrator, cover, chapters, genre, year, description).
     """
     merged = dict(meta)
-    identity = {"title", "author", "authors", "series",
-                "series_position", "asin", "source", "source_label",
-                "lookup_status"}
+    # Author is identity, with one shaping rule: exactly one
+    # name survives (Plex groups a multi-author string as its
+    # own author). A blank author fills with the first returned;
+    # a multi-author value collapses to the returned author that
+    # matches it. A single existing author is never replaced,
+    # and a non-matching record changes nothing.
+    returned_authors = meta_mod.record_author_names(result or {})
+    existing_author = (merged.get("author") or "").strip()
+    if returned_authors and not existing_author:
+        kept_author = meta_mod.choose_single_author(
+            "", returned_authors)
+        merged["author"] = kept_author
+        merged["authors"] = kept_author
+        merged["author_list"] = [kept_author]
+    elif existing_author:
+        matched = meta_mod.matching_author(existing_author,
+                                           returned_authors)
+        if matched:
+            merged["author"] = matched
+            merged["authors"] = matched
+            merged["author_list"] = [matched]
+        elif len(meta_mod.split_author_names(existing_author)) == 1:
+            merged["authors"] = existing_author
+            merged["author_list"] = [existing_author]
+    identity = {"title", "author", "authors", "author_list",
+                "series", "series_position", "asin", "source",
+                "source_label", "lookup_status"}
     for key, value in (result or {}).items():
         if key in identity:
             continue
