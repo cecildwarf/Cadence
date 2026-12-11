@@ -2,7 +2,7 @@
 
 The after-build health-review tab is called "Health check", not
 "Review", so it can never be confused with the before-build order
-review ("Needs order review" in Queue, "Review & confirm" /
+review ("Needs review" in Queue, "Review & confirm" /
 "Review order" in Current book). Only the words the user sees
 changed — internal ids (data-tab="review", review-modal, ...)
 stay as they are. The one exception is the held-book list:
@@ -35,13 +35,36 @@ def test_health_check_tab_label():
     assert 'id="tab-review"' in html
 
 
-def test_order_review_keeps_its_name():
+def test_needs_review_section_sits_above_queue():
+    """Review work comes first on the Queue tab: Cecil works
+    through the holds (order + metadata) at the top, and once
+    they are gone only the queue remains in front of him."""
     html = _read("templates/index.html")
-    assert "Needs order review" in html
+    queue = html.split('id="tab-queue"', 1)[1].split('id="tab-review"', 1)[0]
+    assert "<h3>Needs review</h3>" in queue
+    assert "Needs order review" not in queue
+    assert queue.index('id="needs-review-section"') \
+        < queue.index('id="review-list"') \
+        < queue.index("<h3>Building / queued</h3>") \
+        < queue.index('id="queue-list"')
     assert "Review order" in html
     js = _read("static/app.js")
     assert "Review &amp; confirm" in js
-    assert "NEEDS REVIEW" in js  # badge on order-review rows in Queue
+    assert "NEEDS REVIEW" in js  # badge on review rows in Queue
+
+
+def test_needs_review_section_hidden_when_empty():
+    """With nothing to review, the whole section (heading
+    included) disappears — no empty-state row in its place."""
+    html = _read("templates/index.html")
+    assert '<div id="needs-review-section" class="hidden">' in html
+    js = _read("static/app.js")
+    load_queue = js.split("async function loadQueue", 1)[1] \
+        .split('$("queue-refresh")', 1)[0]
+    assert '$("needs-review-section")' in load_queue
+    assert 'rsection.classList.toggle("hidden", !review.length)' \
+        in load_queue
+    assert "Nothing waiting for review." not in load_queue
 
 
 def test_health_check_strings_in_js():
@@ -71,7 +94,7 @@ def test_health_and_order_review_lists_are_distinct():
     html = _read("templates/index.html")
     queue = html.split('id="tab-queue"', 1)[1].split('id="tab-review"', 1)[0]
     health = html.split('id="tab-review"', 1)[1].split('id="tab-batch"', 1)[0]
-    assert 'id="review-list"' in queue       # Needs order review
+    assert 'id="review-list"' in queue       # Needs review
     assert 'id="health-list"' not in queue
     assert 'id="health-list"' in health      # held books
     assert 'id="review-list"' not in health

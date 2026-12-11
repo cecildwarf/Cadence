@@ -769,7 +769,8 @@
   /* --- Queue tab --- */
   async function loadQueue() {
     const { data } = await api("/api/queue");
-    const qlist = $("queue-list"), rlist = $("review-list");
+    const qlist = $("queue-list"), rlist = $("review-list"),
+      rsection = $("needs-review-section");
     if (!data || !data.ok) { qlist.innerHTML = "<li class='jobrow'>Could not load queue.</li>"; return; }
     const queue = data.queue || [];
     const review = data.needs_review || [];
@@ -809,7 +810,7 @@
       qlist.appendChild(li);
     });
     rlist.innerHTML = "";
-    if (!review.length) rlist.innerHTML = "<li class='jobrow'>Nothing waiting for review.</li>";
+    rsection.classList.toggle("hidden", !review.length);
     review.forEach((j) => {
       const li = document.createElement("li");
       li.className = "jobrow";
