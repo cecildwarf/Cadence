@@ -2161,20 +2161,31 @@ def job_metadata(job_id):
         if asin:
             result = meta_mod.fetch_by_asin(asin, api_url, meta_log)
         elif title:
-            # Interactive Look up only: Apple Books is the secondary
-            # catalog when audnexus positively has no match. Batch
-            # scans call search_best directly and never reach it.
+            # Interactive Look up only: title search, then an
+            # Audible ID embedded in the title/source filenames,
+            # then Apple Books — each only on a positive audnexus
+            # no-match. Batch scans call search_best directly and
+            # never reach this chain.
             duration = 0.0
+            asin_texts = []
             for file_info in job.get("files") or []:
                 try:
                     duration += float(file_info.get("duration") or 0)
                 except (TypeError, ValueError):
                     pass
+                asin_texts.append(file_info.get("name") or
+                                  os.path.basename(
+                                      file_info.get("path") or ""))
             result = meta_mod.search_with_apple_fallback(
-                title, author, duration, api_url, meta_log)
+                title, author, duration, api_url, meta_log,
+                asin_texts=asin_texts)
         else:
             raise ValueError("Give an ASIN or a title to look up — nothing supplied.")
         source = result.get("source") or "audnexus"
+        # The user asked for this record and sees it in the
+        # fields: it is the accepted lookup from here on, and the
+        # build-time stage must not second-guess it.
+        result["lookup_status"] = "accepted"
         flog.log_info(job_id, "metadata",
                       f"{source} lookup OK: '{result.get('title')}' by "
                       f"{result.get('author')} (ASIN {result.get('asin')}, "
@@ -2222,6 +2233,9 @@ def job_fields(job_id):
     data = request.get_json(force=True) or {}
     if isinstance(data.get("metadata"), dict):
         job["metadata"] = {**job.get("metadata", {}), **data["metadata"]}
+        # Hand-edited fields are authoritative: the build-time
+        # lookup stage skips manual jobs entirely.
+        job["metadata"]["lookup_status"] = "manual"
         job["metadata_source"] = "manual"
     if isinstance(data.get("files"), list) and data["files"]:
         job["files"] = data["files"]
@@ -4181,6 +4195,44 @@ def _place_direct(job_id: str):
             downloaded_cover_path, job_id, s["temp_dir"])
 
 
+def _merge_build_time_lookup(meta: dict, result: dict) -> dict:
+    """Merge a build-time ASIN record into job metadata safely.
+
+    Invariant: an unchecked lookup record never overwrites the
+    book's identity. Title, author, and series are never taken
+    from it at build time — by then the fields are either the
+    file's own tags, a confidence-checked lookup, or the user's
+    manual edits, and all three outrank a fresh fetch. The
+    record may only fill blanks among the remaining fields
+    (narrator, cover, chapters, genre, year, description).
+    """
+    merged = dict(meta)
+    identity = {"title", "author", "authors", "series",
+                "series_position", "asin", "source", "source_label",
+                "lookup_status"}
+    for key, value in (result or {}).items():
+        if key in identity:
+            continue
+        if value not in ("", [], None) and not merged.get(key):
+            merged[key] = value
+    return merged
+
+
+def _build_time_lookup_allowed(job: dict, meta: dict) -> bool:
+    """May the build stage fetch the ASIN record to fill blanks?
+
+    No when a lookup was already accepted (audnexus/Apple — the
+    record is on the job), when validation rejected the record
+    for disagreeing with the file, or when the user edited the
+    fields by hand. Those states are authoritative; a fresh
+    fetch must not clobber or resurrect anything.
+    """
+    return bool(meta.get("asin")) and \
+        job.get("metadata_source") not in (
+            "audnexus", "apple-books", "manual") and \
+        meta.get("lookup_status") != "rejected"
+
+
 def _run_build(job_id: str):
     job = load_job(job_id)
     if job is None:
@@ -4235,27 +4287,38 @@ def _run_build(job_id: str):
             _mark_cancelled(job_id, "Cancelled during scanning.")
             return
 
-        # Metadata stage (10-20%): an auto-queued job only has a
-        # filename guess so far — try the ASIN lookup now. A failed
+        # Metadata stage (10-20%): if an ASIN is known but no
+        # checked lookup record is on the job, fetch it now to
+        # fill blank fields. The invariant (see
+        # _merge_build_time_lookup): this unchecked record never
+        # overwrites title/author/series. It is skipped entirely
+        # when a lookup was already accepted (audnexus/Apple —
+        # the record is already on the job), when validation
+        # rejected the record for disagreeing with the file, and
+        # when the user edited the fields by hand — none of those
+        # may be clobbered or resurrected at build time. A failed
         # lookup is a warning, never a blocker.
         _set_progress(job_id, 10, "metadata")
         meta = job.get("metadata") or {}
-        if meta.get("asin") and job.get("metadata_source") != "audnexus":
+        if _build_time_lookup_allowed(job, meta):
             try:
                 result = meta_mod.fetch_by_asin(
                     meta["asin"], s["audnexus_url"],
                     lambda level, msg: _log("metadata", level, msg))
-                job = _update_job(job_id, metadata={**meta, **result},
-                                  metadata_source="audnexus")
+                job = _update_job(
+                    job_id,
+                    metadata=_merge_build_time_lookup(meta, result))
                 meta = job["metadata"] if job else meta
                 _log("metadata", "INFO",
                      f"Metadata lookup OK: '{result.get('title')}' by "
-                     f"{result.get('author')} (ASIN {result.get('asin')})",
+                     f"{result.get('author')} (ASIN {result.get('asin')})"
+                     f" — blank fields filled, title/author/series "
+                     f"kept as they were.",
                      outcome="success")
             except Exception as exc:  # noqa: BLE001
                 _log("metadata", "WARN",
                      f"Metadata lookup failed for ASIN {meta.get('asin')}: {exc} — "
-                     f"continuing with the filename guess; edit the fields "
+                     f"continuing with the fields on the job; edit them "
                      f"from the queue row if the title is wrong.",
                      outcome="warning")
         _set_progress(job_id, 20, "sorting")

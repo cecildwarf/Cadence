@@ -31,9 +31,11 @@ empty for real books:
 Fallback search: ``GET /books/search?q=<title> <author>`` and
 take the first match (verified live 2026-12-02: ``q=Fyre Angie
 Sage`` returns exactly the Fyre record). The interactive lookup
-may then try Apple Books, but only when audnexus positively
-reports no match; transport/HTTP failures do not trigger that
-weaker source, and batch/library scans never use it. If lookup
+may then re-search by an Audible ID (ASIN) embedded in the title
+or source filename, and only then try Apple Books; both weaker
+rungs run only when audnexus positively reports no title match.
+Transport/HTTP failures do not trigger them, and batch/library
+scans never use the interactive chain. If lookup
 fails, the caller proceeds with manual fields — it is never
 allowed to block a build. Diagnostic logging: every request goes through
 ``_audnexus_get``, which logs the exact request (method, full URL
@@ -682,13 +684,33 @@ def _match_text(value: str) -> str:
 
 def _title_variants(title: str) -> list[str]:
     cleaned = _clean_apple_title(title)
-    variants = [cleaned]
+    raw_variants = [cleaned]
     # A subtitle after a colon/dash is packaging as often as it is
-    # identity; compare the core title too.
-    core = re.split(r"\s*[:–—]\s*|\s+-\s+", cleaned, maxsplit=1)[0]
-    if core and core != cleaned:
-        variants.append(core)
-    return [_match_text(v) for v in variants if _match_text(v)]
+    # identity; compare both sides too. The title may equally be
+    # the part after a series prefix ("Septimus Heap: Fyre").
+    parts = re.split(r"\s*[:–—]\s*|\s+-\s+", cleaned, maxsplit=1)
+    if len(parts) == 2:
+        raw_variants.extend(parts)
+    for variant in list(raw_variants):
+        # Series packaging around the actual title, e.g.
+        # "Septimus Heap, Book Seven Fyre" or "Fyre, Book 7".
+        stripped = re.sub(
+            r"^.+?,\s*(?:book|volume|vol\.?)\s*" + _POSITION +
+            r"\s*[:\-–—]?\s+", "", variant, flags=re.IGNORECASE)
+        stripped = re.sub(
+            r"\s*,\s*(?:book|volume|vol\.?)\s*" + _POSITION +
+            r"\s*$", "", stripped, flags=re.IGNORECASE)
+        # Parenthetical packaging ("(Unabridged)", "(A Novel)").
+        stripped = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]\s*", " ",
+                          stripped).strip()
+        if stripped:
+            raw_variants.append(stripped)
+    variants = []
+    for variant in raw_variants:
+        matched = _match_text(variant)
+        if matched and matched not in variants:
+            variants.append(matched)
+    return variants
 
 
 def _apple_title_score(query_title: str, candidate_title: str) -> float:
@@ -750,6 +772,81 @@ def _apple_author_agrees(query_author: str, candidate_author: str) -> bool:
         if len(c_first) == 1 and q_first.startswith(c_first):
             return True
     return False
+
+
+def title_match_score(title_a: str, title_b: str) -> float:
+    """0..1 title similarity, packaging-aware.
+
+    Series prefixes ("[2] Title", "Series, Book Seven Title"),
+    subtitles, and edition parentheticals do not count as a
+    different title; a sequel suffix ("Title Returns") does.
+    Shared by the Apple match-safety bar and the queue-time
+    confidence comparison against a file's existing tags.
+    """
+    return _apple_title_score(title_a, title_b)
+
+
+def author_names_agree(author_a: str, author_b: str) -> bool:
+    """True when two author strings plausibly name the same person
+    (initials and full names agree; a shared surname alone does
+    not). An empty first author agrees with anything — there is
+    no evidence to contradict."""
+    return _apple_author_agrees(author_a, author_b)
+
+
+def series_names_agree(series_a: str, series_b: str) -> bool:
+    """True when two series names plausibly name the same series.
+
+    Naming variants are common ("Pride and Pranks" vs "A Pride
+    and Pranks Romance"), so token containment and near-identical
+    spellings agree; genuinely different names do not.
+    """
+    name_a = _match_text(_clean_series_name(series_a or ""))
+    name_b = _match_text(_clean_series_name(series_b or ""))
+    if not name_a or not name_b:
+        return False
+    if name_a == name_b:
+        return True
+    tokens_a, tokens_b = set(name_a.split()), set(name_b.split())
+    if tokens_a <= tokens_b or tokens_b <= tokens_a:
+        return True
+    return difflib.SequenceMatcher(None, name_a, name_b).ratio() >= 0.82
+
+
+def parse_series_value(text: str) -> tuple[str, str]:
+    """(series name, position) from a grouping-style tag value.
+
+    Handles the shapes Cadence and Audible write: "Septimus Heap,
+    Book 7", "Septimus Heap #7", "Book 7 of the Septimus Heap".
+    A bare name with no position returns ("", "") — a name alone
+    is not stamped as series evidence.
+    """
+    text = " ".join((text or "").split()).strip()
+    if not text:
+        return "", ""
+    found = _series_from_text(text)
+    if found[0]:
+        return found
+    patterns = (
+        r"^(.+?)(?:\s+series)?\s*,\s*(?:book|volume|vol\.?)\s*("
+        + _POSITION + r")\s*$",
+        r"^(.+?)(?:\s+series)?\s+#\s*(" + _POSITION + r")\s*$",
+        r"^(?:book|volume|vol\.?)\s+(" + _POSITION +
+        r")\s+(?:of|in)\s+(?:the\s+)?(.+?)(?:\s+series)?\s*$",
+    )
+    for i, pattern in enumerate(patterns):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if not match:
+            continue
+        if i == 2:
+            name = _clean_series_name(match.group(2))
+            position = _normalise_series_position(match.group(1))
+        else:
+            name = _clean_series_name(match.group(1))
+            position = _normalise_series_position(match.group(2))
+        if name and position:
+            return name, position
+    return "", ""
 
 
 def _apple_cover_url(book: dict) -> str:
@@ -915,18 +1012,57 @@ def search_apple_books(title: str, author: str = "",
 def search_with_apple_fallback(title: str, author: str = "",
                                duration_sec: float = 0,
                                api_url: str = DEFAULT_API_URL,
-                               log=None) -> dict:
-    """Interactive lookup: audnexus, then Apple only on no-match.
+                               log=None, asin_texts=()) -> dict:
+    """Interactive lookup chain, in order:
+
+    1. audnexus title/author search;
+    2. on a positive no-match, re-search by any Audible ID
+       (ASIN) embedded in the title text or ``asin_texts`` (the
+       job's source filenames — Audible downloads carry the ID,
+       e.g. ``Double or Nothing_B0B8KTYGWF_LC_128_44100_Stereo``);
+    3. only then Apple Books (audiobook, then ebook).
 
     Batch/library code must call search_best/search_all directly;
     this wrapper is intentionally only for the user-triggered
-    Look up flow. If Apple also misses or fails, the original
-    audnexus no-match error is re-raised so the manual-fields
-    outcome is unchanged.
+    Look up flow. An ASIN fetch that fails is logged and the chain
+    continues to Apple — the title search already proved audnexus
+    is reachable. If every rung misses, the original audnexus
+    no-match error is re-raised so the manual-fields outcome is
+    unchanged.
     """
     try:
         return search(title, author, api_url, log)
     except AudnexusNoMatchError as audnexus_exc:
+        candidates: list[str] = []
+        for text in (title, *(asin_texts or ())):
+            asin = extract_asin(text or "")
+            if asin and asin not in candidates:
+                candidates.append(asin)
+        for asin in candidates:
+            if log is not None:
+                log("INFO", "audnexus title search has no match; "
+                            f"re-searching by Audible ID {asin} found "
+                            "in the title/filename")
+            # A failed ID attempt is one rung of a chain, not the
+            # lookup failing — keep its diagnostics at INFO.
+            asin_log = None
+            if log is not None:
+                asin_log = lambda level, msg: log(  # noqa: E731
+                    "INFO" if level == "ERROR" else level, msg)
+            try:
+                result = fetch_by_asin(asin, api_url, asin_log)
+            except Exception as asin_exc:  # noqa: BLE001 - next rung
+                if log is not None:
+                    log("INFO", f"Audible ID {asin} did not produce "
+                                f"a match: {type(asin_exc).__name__}: "
+                                f"{asin_exc}")
+                continue
+            result["source_label"] = f"Matched by Audible ID {asin}"
+            if log is not None:
+                log("INFO", f"Audible ID {asin} match: "
+                            f"'{result.get('title')}' by "
+                            f"{result.get('author')}")
+            return result
         if log is not None:
             log("INFO", "audnexus has no match; trying Apple Books "
                         "as the secondary catalog")
