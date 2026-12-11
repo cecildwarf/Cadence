@@ -1026,9 +1026,11 @@
       return;
     }
     const stuck = data.stuck || [], leftovers = data.leftovers || [];
-    $("temp-check-msg").textContent = stuck.length
-      ? stuck.length + " audiobook(s) stuck in temp · " + (data.temp_dir || "")
-      : "";
+    const cleaned = data.cleaned_leftovers || 0;
+    const msgParts = [];
+    if (stuck.length) msgParts.push(stuck.length + " audiobook(s) stuck in temp · " + (data.temp_dir || ""));
+    if (cleaned > 0) msgParts.push("Cleaned up " + cleaned + " leftover file(s)");
+    $("temp-check-msg").textContent = msgParts.join(" · ");
     list.innerHTML = "";
     if (!stuck.length && !leftovers.length) list.innerHTML = "<li class='jobrow'>Temp folder is clear.</li>";
     stuck.forEach((item) => {
@@ -1053,10 +1055,14 @@
     leftovers.forEach((item) => {
       const li = document.createElement("li");
       li.className = "jobrow";
+      const inUse = item.can_delete === false;
       li.innerHTML = "<span class='filename'>" + esc(item.filename) + "</span>"
-        + "<div class='meta-line'>" + esc(fmtBytes(item.size)) + " · leftover file · " + esc(item.age || fmtAge(item.age_sec)) + "</div>"
-        + "<div class='row'><button class='danger' data-delete='1'>🗑 Delete</button></div>";
-      li.querySelector("[data-delete]").addEventListener("click", () => tempDelete(item.filename));
+        + "<div class='meta-line'>" + esc(fmtBytes(item.size)) + " · "
+        + (inUse ? "in use by an active job" : "leftover file")
+        + " · " + esc(item.age || fmtAge(item.age_sec)) + "</div>"
+        + (inUse ? "" : "<div class='row'><button class='danger' data-delete='1'>🗑 Delete</button></div>");
+      const deleteBtn = li.querySelector("[data-delete]");
+      if (deleteBtn) deleteBtn.addEventListener("click", () => tempDelete(item.filename));
       list.appendChild(li);
     });
   }

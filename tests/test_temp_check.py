@@ -3,13 +3,22 @@
 Stuck = a finished .m4b staging file ({job}-output.m4b or
 {job}-place.m4b) in the temp folder whose job is not active
 (failed, cancelled, done, or no job record at all). Files from
-active jobs are never listed. Place retries the move into the
-job's recorded Plex destination (refusing when it already
-exists); Delete removes the stray file after the UI confirms.
-Shared build intermediates (ffmetadata.txt, concat.txt, ...) are
-never listed — every build overwrites them under fixed names, so
-they can never accumulate; listing them after every build was
-pure noise. Leftovers are orphaned per-job covers only.
+active jobs are never listed as stuck. Place retries the move
+into the job's recorded Plex destination (refusing when it
+already exists); Delete removes the stray file after the UI
+confirms. Stuck books are never auto-swept — they are decisions.
+
+Per-job cover temps are the opposite: once a project is finished
+(done / failed / cancelled / rejected / held for health review)
+or its record is gone, temp/<jobid>-cover.jpg has no further use
+(Approve reads the Review copy), so the check sweeps it
+automatically and reports the count. Covers for created /
+queued / building jobs are kept and listed without a Delete
+action. Shared build intermediates (ffmetadata.txt, concat.txt,
+...) are never listed or swept — every build overwrites them
+under fixed names, so they can never accumulate; listing them
+after every build was pure noise. Unrecognized temp files are
+never swept either.
 """
 import os
 import sys
@@ -78,6 +87,7 @@ def _check(client):
     data = res.get_json()
     assert data["ok"] is True
     assert "temp_dir" in data and "stuck" in data and "leftovers" in data
+    assert "cleaned_leftovers" in data
     return data
 
 
@@ -212,37 +222,156 @@ def test_shared_intermediates_never_listed(client):
     assert data["leftovers"] == []
 
 
-def test_leftovers_only_covers_stuck_still_listed(client):
+def test_dead_cover_swept_stuck_still_listed(client):
     c, tmp_path = client
     for name in ("ffmetadata.txt", "concat.txt", "output.m4b",
                  "rewrite-ffmetadata.txt"):
         _stage(tmp_path, name, size=64)
-    _stage(tmp_path, "gone-cover.jpg", size=32)
+    cover = _stage(tmp_path, "gone-cover.jpg", size=32)
     _job(tmp_path, "failed9", "failed")
     _stage(tmp_path, "failed9-output.m4b", size=512)
     data = _check(c)
-    assert [s["filename"] for s in data["leftovers"]] == ["gone-cover.jpg"]
+    # The orphaned cover cleaned itself up; the stuck book is a
+    # decision and stays listed for Place/Delete.
+    assert data["leftovers"] == []
+    assert data["cleaned_leftovers"] == 1
+    assert not os.path.exists(cover)
     assert [s["filename"] for s in data["stuck"]] == ["failed9-output.m4b"]
+    # Shared intermediates untouched.
+    for name in ("ffmetadata.txt", "concat.txt", "output.m4b",
+                 "rewrite-ffmetadata.txt"):
+        assert os.path.exists(tmp_path / "data" / "temp" / name)
 
 
-def test_leftover_cover_delete_works(client):
+@pytest.mark.parametrize("status", ["done", "failed", "cancelled",
+                                    "rejected", "needs_health_review"])
+def test_finished_job_cover_swept(client, status):
     c, tmp_path = client
-    _stage(tmp_path, "gone-cover.jpg", size=32)
+    job = _job(tmp_path, "finished1", status)
+    cover = _stage(tmp_path, "finished1-cover.jpg", size=32)
+    # A held book's Review copy is a different file and must
+    # survive the sweep untouched.
+    review_cover = tmp_path / "review" / "cover.jpg"
+    review_cover.parent.mkdir(parents=True)
+    review_cover.write_bytes(b"review copy")
+    job["review_path"] = str(tmp_path / "review" / "Flyte.m4b")
+    app_mod.save_job(job)
     data = _check(c)
-    assert [s["filename"] for s in data["leftovers"]] == ["gone-cover.jpg"]
-    res = c.post("/api/temp-check/delete", json={"filename": "gone-cover.jpg"})
+    assert data["cleaned_leftovers"] == 1
+    assert data["leftovers"] == []
+    assert not os.path.exists(cover)
+    assert review_cover.read_bytes() == b"review copy"
+    # Second check: nothing left to clean, count back to zero.
+    assert _check(c)["cleaned_leftovers"] == 0
+
+
+def test_orphan_cover_swept_without_job_record(client):
+    c, tmp_path = client
+    cover = _stage(tmp_path, "cf57689e6ab1-cover.jpg", size=32)
+    data = _check(c)
+    assert data["cleaned_leftovers"] == 1
+    assert data["leftovers"] == []
+    assert not os.path.exists(cover)
+
+
+@pytest.mark.parametrize("status", ["created", "queued", "building"])
+def test_active_job_cover_kept_and_listed(client, status):
+    c, tmp_path = client
+    _job(tmp_path, "active9", status)
+    cover = _stage(tmp_path, "active9-cover.jpg", size=32)
+    data = _check(c)
+    assert data["cleaned_leftovers"] == 0
+    assert [s["filename"] for s in data["leftovers"]] == ["active9-cover.jpg"]
+    item = data["leftovers"][0]
+    assert item["job_id"] == "active9"
+    assert item["job_status"] == status
+    assert item["can_delete"] is False
+    assert os.path.exists(cover)
+    # And it cannot be deleted out from under the active job.
+    res = c.post("/api/temp-check/delete",
+                 json={"filename": "active9-cover.jpg"})
+    assert res.status_code == 409
+    assert os.path.exists(cover)
+
+
+def test_unrecognized_temp_files_never_swept(client):
+    c, tmp_path = client
+    names = ("notes.txt", "family.jpg", "cover.jpg", "-cover.jpg",
+             "gone-cover.png", "random.m4b")
+    for name in names:
+        _stage(tmp_path, name, size=32)
+    data = _check(c)
+    assert data["cleaned_leftovers"] == 0
+    assert data["leftovers"] == []
+    assert data["stuck"] == []
+    for name in names:
+        assert os.path.exists(tmp_path / "data" / "temp" / name)
+
+
+def test_zero_leftovers_reports_zero_cleaned(client):
+    c, tmp_path = client
+    data = _check(c)
+    assert data["cleaned_leftovers"] == 0
+    assert data["leftovers"] == []
+    assert data["stuck"] == []
+    # The quiet line is conditional on a nonzero count.
+    app_js = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "static", "app.js")
+    with open(app_js) as fh:
+        js = fh.read()
+    assert "cleaned_leftovers" in js
+    assert "Cleaned up " in js
+    assert "cleaned > 0" in js
+
+
+def test_sweep_failure_leaves_cover_listed(client, monkeypatch):
+    c, tmp_path = client
+    _job(tmp_path, "done9", "done")
+    cover = _stage(tmp_path, "done9-cover.jpg", size=32)
+    real_remove = os.remove
+
+    def failing_remove(path, *args, **kwargs):
+        if str(path).endswith("-cover.jpg"):
+            raise PermissionError("read-only")
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(app_mod.os, "remove", failing_remove)
+    data = _check(c)
+    assert data["cleaned_leftovers"] == 0
+    assert [s["filename"] for s in data["leftovers"]] == ["done9-cover.jpg"]
+    assert data["leftovers"][0]["can_delete"] is True
+    assert os.path.exists(cover)
+
+
+def test_manual_delete_still_works_for_unswept_cover(client):
+    # An unrecognized job status is not provably dead, so the
+    # cover is listed for a manual decision instead of swept.
+    c, tmp_path = client
+    _job(tmp_path, "odd1", "mystery")
+    cover = _stage(tmp_path, "odd1-cover.jpg", size=32)
+    data = _check(c)
+    assert data["cleaned_leftovers"] == 0
+    assert [s["filename"] for s in data["leftovers"]] == ["odd1-cover.jpg"]
+    assert data["leftovers"][0]["can_delete"] is True
+    res = c.post("/api/temp-check/delete",
+                 json={"filename": "odd1-cover.jpg"})
     assert res.status_code == 200
-    assert not os.path.exists(tmp_path / "data" / "temp" / "gone-cover.jpg")
+    assert not os.path.exists(cover)
     assert _check(c)["leftovers"] == []
 
 
-def test_orphan_cover_listed_active_cover_hidden(client):
+def test_delete_dead_cover_reports_auto_cleaned(client):
+    # Posting Delete for a dead cover without a prior check: the
+    # check inside the endpoint sweeps it, and that is success,
+    # not a refusal.
     c, tmp_path = client
-    _stage(tmp_path, "gone-cover.jpg", size=32)
-    _job(tmp_path, "active3", "building")
-    _stage(tmp_path, "active3-cover.jpg", size=32)
-    data = _check(c)
-    assert [s["filename"] for s in data["leftovers"]] == ["gone-cover.jpg"]
+    _job(tmp_path, "done7", "done")
+    cover = _stage(tmp_path, "done7-cover.jpg", size=32)
+    res = c.post("/api/temp-check/delete",
+                 json={"filename": "done7-cover.jpg"})
+    assert res.status_code == 200
+    assert res.get_json()["ok"] is True
+    assert not os.path.exists(cover)
 
 
 def test_path_traversal_rejected(client):

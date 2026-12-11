@@ -2684,8 +2684,27 @@ def review_api():
 # .m4b sitting there instead of in Plex — and nothing watched for
 # it (Magic Tree House sat in temp unnoticed since 2026-12-02).
 # This check lists those strays so they can be placed or deleted.
+# It is a stuck-project viewer, not a chore list: per-job cover
+# temps left by finished projects (or by jobs whose records are
+# gone) are swept automatically, because the cover has already
+# been embedded/copied where it belongs — for a held book that is
+# the Review copy Approve reads, never this temp original.
 
 TEMP_STAGING_SUFFIXES = ("-output.m4b", "-place.m4b")
+TEMP_COVER_SUFFIX = "-cover.jpg"
+# Cover temps are disposable once the runner has exited. Held
+# books belong here too, even though needs_health_review is an
+# active status for folder ownership: Approve uses the Review
+# copy of the cover, not temp/<jobid>-cover.jpg.
+TEMP_COVER_SWEEP_STATUSES = {
+    "done", "failed", "cancelled", "rejected", "needs_health_review",
+}
+# The only states in which a cover temp may still be needed by a
+# runner that has not finished: waiting for order review
+# ("created"), queued, or building. Any other unrecognized status
+# is not provably dead, so it is listed for a manual decision
+# rather than swept.
+TEMP_COVER_KEEP_STATUSES = {"created", "queued", "building"}
 
 
 def _fmt_age(seconds: float) -> str:
@@ -2703,29 +2722,82 @@ def _temp_dir() -> str:
     return (SETTINGS.get("temp_dir") or "").strip()
 
 
+def _sweep_dead_cover_temp(path: str, job_id: str, temp_dir: str,
+                           owner_status: str | None) -> bool:
+    """Delete one provably-dead ``temp/<jobid>-cover.jpg``.
+
+    Exact-path discipline, mirroring
+    ``_remove_downloaded_cover_temp``: only the named job's cover
+    directly inside the temp folder can go. Returns True when the
+    file is gone afterwards. A failure is logged and returns
+    False so the caller leaves the file listed; this helper never
+    raises into the temp-check endpoint."""
+    expected = os.path.join(temp_dir, f"{job_id}{TEMP_COVER_SUFFIX}")
+    if os.path.normpath(path) != os.path.normpath(expected):
+        return False
+    log_job_id = job_id if owner_status is not None else None
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        flog.log_warn(log_job_id, "temp-check",
+                      f"Could not auto-clean leftover cover temp "
+                      f"{path}: {exc}")
+        return False
+    owner = (f"job {job_id} is {owner_status}"
+             if owner_status is not None else "no job record")
+    flog.log_info(log_job_id, "temp-check",
+                  f"Auto-cleaned leftover cover temp: {path} ({owner}).",
+                  outcome="success")
+    return True
+
+
 def _temp_check() -> dict:
-    """Stuck audiobooks + leftover clutter currently in the temp folder.
+    """Stuck audiobooks + unswept clutter currently in temp.
 
     Stuck = a finished .m4b staging file whose job is not active
     (failed, cancelled, done, or no job record at all). Files from
-    active jobs are never listed. Leftovers are orphaned per-job
-    covers only — the shared build intermediates (ffmetadata.txt,
-    concat.txt, output.m4b, rewrite-ffmetadata.txt) are
-    overwritten by every build under fixed names, so they can
-    never accumulate and are never listed.
+    active jobs are never listed; stuck books stay manual
+    Place/Delete decisions and are never swept.
+
+    Per-job cover temps are swept automatically when their job is
+    finished (done / failed / cancelled / rejected / held for
+    health review) or its record is gone. Covers belonging to a
+    created / queued / building job are kept and listed without a
+    Delete action, as are covers whose deletion failed or whose
+    job status is unrecognized. The shared build intermediates
+    (ffmetadata.txt, concat.txt, output.m4b,
+    rewrite-ffmetadata.txt) are overwritten by every build under
+    fixed names, so they can never accumulate and are never
+    listed. Unrecognized temp files are never swept or listed.
     """
     temp_dir = _temp_dir()
     stuck, leftovers = [], []
+    cleaned_leftovers = 0
     if not temp_dir or not os.path.isdir(temp_dir):
-        return {"temp_dir": temp_dir, "stuck": stuck, "leftovers": leftovers}
+        return {"temp_dir": temp_dir, "stuck": stuck,
+                "leftovers": leftovers,
+                "cleaned_leftovers": cleaned_leftovers}
     jobs = {j.get("id"): j for j in list_jobs()}
     now = time.time()
-    for name in sorted(os.listdir(temp_dir)):
+    try:
+        names = sorted(os.listdir(temp_dir))
+    except OSError as exc:
+        flog.log_warn(None, "temp-check",
+                      f"Could not list temp folder {temp_dir}: {exc}")
+        return {"temp_dir": temp_dir, "stuck": stuck,
+                "leftovers": leftovers,
+                "cleaned_leftovers": cleaned_leftovers}
+    for name in names:
         path = os.path.join(temp_dir, name)
         if not os.path.isfile(path):
             continue
-        mtime = os.path.getmtime(path)
-        size = os.path.getsize(path)
+        try:
+            mtime = os.path.getmtime(path)
+            size = os.path.getsize(path)
+        except OSError:
+            mtime, size = now, 0
         age_sec = now - mtime
         job_id = None
         for suffix in TEMP_STAGING_SUFFIXES:
@@ -2748,28 +2820,47 @@ def _temp_check() -> dict:
                 "destination": dest,
             })
             continue
-        # Leftover clutter is orphaned per-job covers only. The
-        # shared intermediates (ffmetadata.txt, concat.txt,
-        # output.m4b, rewrite-ffmetadata.txt) are regenerating
-        # build inputs, overwritten by every build under fixed
-        # names — they can never accumulate, and listing them
-        # after every build was pure noise.
-        if not name.endswith("-cover.jpg"):
+        # Leftover clutter is per-job covers only. The shared
+        # intermediates (ffmetadata.txt, concat.txt, output.m4b,
+        # rewrite-ffmetadata.txt) are regenerating build inputs,
+        # overwritten by every build under fixed names — they can
+        # never accumulate, and listing them after every build was
+        # pure noise. Anything else unrecognized is left entirely
+        # alone: not swept, not listed.
+        if not name.endswith(TEMP_COVER_SUFFIX):
             continue
-        owner = jobs.get(name[: -len("-cover.jpg")])
-        if owner is not None and \
-                owner.get("status") in ACTIVE_JOB_STATUSES:
+        cover_job_id = name[: -len(TEMP_COVER_SUFFIX)]
+        if not cover_job_id:
             continue
-        leftovers.append({"filename": name, "size": size,
-                          "age_sec": age_sec, "age": _fmt_age(age_sec)})
+        owner = jobs.get(cover_job_id)
+        owner_status = owner.get("status") if owner is not None else None
+        if owner is None or owner_status in TEMP_COVER_SWEEP_STATUSES:
+            if _sweep_dead_cover_temp(path, cover_job_id, temp_dir,
+                                      owner_status):
+                cleaned_leftovers += 1
+                continue
+            # Deletion failed (already logged): fall through and
+            # list it so the manual Delete button remains.
+        leftovers.append({
+            "filename": name, "size": size,
+            "age_sec": age_sec, "age": _fmt_age(age_sec),
+            "job_id": cover_job_id,
+            "job_status": owner_status or "unknown",
+            # An active job may still need its cover; everything
+            # else listed here (failed sweep, unrecognized status)
+            # keeps the manual Delete decision.
+            "can_delete": owner_status not in TEMP_COVER_KEEP_STATUSES,
+        })
     stuck.sort(key=lambda item: item["age_sec"], reverse=True)
     leftovers.sort(key=lambda item: item["age_sec"], reverse=True)
-    return {"temp_dir": temp_dir, "stuck": stuck, "leftovers": leftovers}
+    return {"temp_dir": temp_dir, "stuck": stuck,
+            "leftovers": leftovers,
+            "cleaned_leftovers": cleaned_leftovers}
 
 
 @app.route("/api/temp-check")
 def temp_check_api():
-    """Stuck audiobooks + leftover clutter in the temp folder."""
+    """Stuck audiobooks in temp; dead cover leftovers auto-swept."""
     return jsonify({"ok": True, **_temp_check()})
 
 
@@ -2844,22 +2935,39 @@ def temp_check_place_api():
 
 @app.route("/api/temp-check/delete", methods=["POST"])
 def temp_check_delete_api():
-    """Delete a stuck file or leftover from the temp folder
-    (confirmed in the UI first). The job record is left alone —
-    only the stray file goes."""
+    """Delete a stuck file or unswept leftover from the temp
+    folder (confirmed in the UI first). The job record is left
+    alone — only the stray file goes. A dead cover temp is swept
+    by the check itself, so deleting one is already done; an
+    active job's cover is refused."""
     data = request.get_json(force=True, silent=True) or {}
     filename = (data.get("filename") or "").strip()
     path, err = _resolve_temp_file(filename)
     if err is not None:
         return err
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
     check = _temp_check()
+    leftover = next((s for s in check["leftovers"]
+                     if s["filename"] == filename), None)
+    if leftover is not None and not leftover.get("can_delete", True):
+        return jsonify({"ok": False,
+                        "error": "File is in use — its job is "
+                                 "still active."}), 409
     known = any(s["filename"] == filename for s in check["stuck"]) or \
-        any(s["filename"] == filename for s in check["leftovers"])
+        leftover is not None
     if not known:
+        # The check sweeps dead cover temps itself: if this one
+        # vanished during the check, the delete is already done.
+        if filename.endswith(TEMP_COVER_SUFFIX) and \
+                not os.path.exists(path):
+            return jsonify({"ok": True, "size": size,
+                            "auto_cleaned": True})
         return jsonify({"ok": False,
                         "error": "File is not listed — its job is "
                                  "still active."}), 409
-    size = os.path.getsize(path)
     try:
         os.remove(path)
     except OSError as exc:
