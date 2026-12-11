@@ -2136,18 +2136,40 @@ def job_metadata(job_id):
         if asin:
             result = meta_mod.fetch_by_asin(asin, api_url, meta_log)
         elif title:
-            result = meta_mod.search(title, author, api_url, meta_log)
+            # Interactive Look up only: Apple Books is the secondary
+            # catalog when audnexus positively has no match. Batch
+            # scans call search_best directly and never reach it.
+            duration = 0.0
+            for file_info in job.get("files") or []:
+                try:
+                    duration += float(file_info.get("duration") or 0)
+                except (TypeError, ValueError):
+                    pass
+            result = meta_mod.search_with_apple_fallback(
+                title, author, duration, api_url, meta_log)
         else:
             raise ValueError("Give an ASIN or a title to look up — nothing supplied.")
+        source = result.get("source") or "audnexus"
         flog.log_info(job_id, "metadata",
-                      f"audnexus lookup OK: '{result.get('title')}' by "
+                      f"{source} lookup OK: '{result.get('title')}' by "
                       f"{result.get('author')} (ASIN {result.get('asin')}, "
                       f"series: {result.get('series')} {result.get('series_position')}, "
                       f"year {result.get('year')})",
                       outcome="success",
-                      extra={"asin": result.get("asin"), "api_url": api_url})
-        job["metadata"] = {**job.get("metadata", {}), **result}
-        job["metadata_source"] = "audnexus"
+                      extra={"asin": result.get("asin"), "api_url": api_url,
+                             "source": source})
+        if source == "apple-books":
+            # Apple fills what it knows; blanks (chapters, and
+            # narrator/runtime/series when not explicit) must not
+            # erase values already on the job.
+            merged = dict(job.get("metadata", {}))
+            merged.update({key: value for key, value in result.items()
+                           if value not in ("", [], None)})
+            job["metadata"] = merged
+            result = merged
+        else:
+            job["metadata"] = {**job.get("metadata", {}), **result}
+        job["metadata_source"] = source
         save_job(job)
         return jsonify({"ok": True, "metadata": result, "job": job})
     except Exception as exc:  # noqa: BLE001 — exact failure must reach the UI

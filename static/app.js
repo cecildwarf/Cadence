@@ -638,7 +638,8 @@
     });
     if (data && data.ok) {
       currentJob.metadata = data.metadata;
-      $("lookup-msg").textContent = "✓ Found: " + data.metadata.title + ".";
+      $("lookup-msg").textContent = "✓ Found: " + data.metadata.title + "."
+        + (data.metadata.source_label ? " " + data.metadata.source_label + "." : "");
       renderJob();
     } else {
       $("lookup-msg").textContent = "✕ Lookup failed: " + ((data && data.error) || "unknown error") + " — edit the fields manually.";

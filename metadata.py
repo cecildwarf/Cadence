@@ -30,9 +30,12 @@ empty for real books:
 
 Fallback search: ``GET /books/search?q=<title> <author>`` and
 take the first match (verified live 2026-12-02: ``q=Fyre Angie
-Sage`` returns exactly the Fyre record). If both fail, the
-caller proceeds with manual fields — the lookup is never allowed
-to block a build. Diagnostic logging: every request goes through
+Sage`` returns exactly the Fyre record). The interactive lookup
+may then try Apple Books, but only when audnexus positively
+reports no match; transport/HTTP failures do not trigger that
+weaker source, and batch/library scans never use it. If lookup
+fails, the caller proceeds with manual fields — it is never
+allowed to block a build. Diagnostic logging: every request goes through
 ``_audnexus_get``, which logs the exact request (method, full URL
 with the query string as sent, params dict, headers) before
 sending, and on a non-200 logs the status code, content-type and
@@ -58,11 +61,25 @@ audnexus field mapping (as returned by the API):
 
 from __future__ import annotations
 
+import difflib
+import html
 import re
+import unicodedata
+
 import requests
 
 DEFAULT_API_URL = "https://api.audnex.us"
+APPLE_SEARCH_URL = "https://itunes.apple.com/search"
 TIMEOUT = 15
+
+
+class AudnexusNoMatchError(ValueError):
+    """Audnexus answered successfully but has no matching book.
+
+    This is deliberately distinct from transport/HTTP failures:
+    only a positive no-match may trigger the interactive Apple
+    Books fallback. It remains a ValueError for existing callers.
+    """
 
 _ASIN_RE = re.compile(r"(?<![A-Z0-9])(B0[A-Z0-9]{8})(?![A-Z0-9])", re.IGNORECASE)
 
@@ -164,8 +181,9 @@ def _chapter_seconds(ch: dict) -> tuple[float, float]:
     return start, length
 
 
-def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
-    """One audnexus GET with diagnostic logging.
+def _logged_get(log, url, params=None, *, error_level="ERROR",
+                source="audnexus"):
+    """One metadata GET with diagnostic logging.
 
     Logs the exact request before sending — method, the full URL
     with the query string as requests will send it (params rendered
@@ -184,8 +202,8 @@ def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
     the caller decides what the status means. ``log`` is a
     ``log(level, message)`` callable or None (callers without a
     job log, and tests, pass None). No secret is ever sent to
-    audnexus — no key, no auth header — so none can leak into
-    these lines.
+    either service — no key, no auth header — so none can leak
+    into these lines.
     """
     headers = {"Accept": "application/json"}
     # Prepare through a Session so the logged headers are the ones
@@ -196,7 +214,7 @@ def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
         requests.Request("GET", url, params=params, headers=headers))
     if log is not None:
         log("INFO",
-            f"audnexus request: GET {prepared.url} "
+            f"{source} request: GET {prepared.url} "
             f"params={params or {}} headers={dict(prepared.headers)}")
     try:
         resp = requests.get(url, params=params, timeout=TIMEOUT,
@@ -204,7 +222,7 @@ def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
     except requests.RequestException as exc:
         if log is not None:
             log(error_level,
-                f"audnexus request failed: {type(exc).__name__}: {exc} "
+                f"{source} request failed: {type(exc).__name__}: {exc} "
                 f"(GET {prepared.url})")
         raise
     if resp.status_code != 200:
@@ -213,12 +231,17 @@ def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
             ctype = (getattr(resp, "headers", None) or {}).get(
                 "Content-Type", "")
             log(error_level,
-                f"audnexus error response: HTTP {resp.status_code} "
+                f"{source} error response: HTTP {resp.status_code} "
                 f"content-type={ctype} body={body}")
     return resp
 
 
-def _parse_json(log, resp, url, *, level="ERROR"):
+def _audnexus_get(log, url, params=None, *, error_level="ERROR"):
+    return _logged_get(log, url, params=params,
+                       error_level=error_level, source="audnexus")
+
+
+def _parse_json(log, resp, url, *, level="ERROR", source="audnexus"):
     """resp.json() with the body logged when it is not JSON — a
     200 with a garbage body is otherwise invisible."""
     try:
@@ -227,7 +250,7 @@ def _parse_json(log, resp, url, *, level="ERROR"):
         if log is not None:
             body = (getattr(resp, "text", "") or "")[:2000]
             log(level,
-                f"audnexus bad JSON response: {type(exc).__name__}: {exc} "
+                f"{source} bad JSON response: {type(exc).__name__}: {exc} "
                 f"(HTTP {resp.status_code} GET {url}) body={body}")
         raise
 
@@ -322,6 +345,7 @@ def normalise(book: dict) -> dict:
         "runtime_minutes": (runtime_seconds / 60.0
                             if runtime_seconds else None),
         "source": "audnexus",
+        "source_label": "",
     }
 
 
@@ -380,9 +404,14 @@ def search_all(title: str, author: str = "",
     else:
         books = []
     if not books:
-        raise ValueError(f"audnexus: no match for title '{title}'")
-    return [normalise(b) for b in books if isinstance(b, dict)
-            and b.get("title")]
+        raise AudnexusNoMatchError(
+            f"audnexus: no match for title '{title}'")
+    results = [normalise(b) for b in books if isinstance(b, dict)
+               and b.get("title")]
+    if not results:
+        raise AudnexusNoMatchError(
+            f"audnexus: no match for title '{title}'")
+    return results
 
 
 def pick_best_edition(candidates: list[dict], duration_sec: float,
@@ -460,3 +489,451 @@ def search(title: str, author: str = "", api_url: str = DEFAULT_API_URL,
         book["chapters"] = _normalise_chapters(
             _fetch_chapters(book["asin"], api_url, log))
     return book
+
+
+# ---------------------------------------------------------------------------
+# Apple Books fallback (interactive lookup only)
+# ---------------------------------------------------------------------------
+
+def _clean_apple_title(title: str) -> str:
+    """Apple storefront title -> book title.
+
+    Removes edition/series packaging from the end, e.g.
+    "(Unabridged)" or "(Some Series, Book 7)". Series facts are
+    extracted separately, and only when explicitly stated.
+    """
+    cleaned = " ".join((title or "").split()).strip(" -–—")
+    patterns = (
+        r"\s*[\(\[]\s*(?:unabridged|abridged)\s*[\)\]]\s*$",
+        r"\s*[\(\[][^\)\]]*\b(?:book|volume|vol\.?)\s*"
+        r"(?:\d+(?:\.\d+)?|[ivxlcdm]+)\s*[\)\]]\s*$",
+        r"\s*[\(\[][^\)\]]*\bseries\b[^\)\]]*[\)\]]\s*$",
+        r"\s*[\(\[][^\)\]]*#\s*\d+(?:\.\d+)?\s*[\)\]]\s*$",
+        r"\s*[\(\[][A-Za-z][^\)\]]*\s+\d+(?:\.\d+)?\s*[\)\]]\s*$",
+        r"\s*:\s*[^:]+(?:\s+series)?\s*,\s*"
+        r"(?:book|volume|vol\.?)\s*(?:\d+(?:\.\d+)?|[ivxlcdm]+)\s*$",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for pattern in patterns:
+            new = re.sub(pattern, "", cleaned, flags=re.IGNORECASE).strip()
+            if new != cleaned:
+                cleaned = new
+                changed = True
+    return cleaned.strip(" -–—")
+
+
+_NUMBER_WORDS = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17",
+    "eighteen": "18", "nineteen": "19", "twenty": "20",
+}
+_POSITION = (r"(?:\d+(?:\.\d+)?|" + "|".join(_NUMBER_WORDS) + r")")
+
+
+def _normalise_series_position(value) -> str:
+    text = str(value or "").strip().lower()
+    if text in _NUMBER_WORDS:
+        return _NUMBER_WORDS[text]
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        whole, dot, frac = text.partition(".")
+        whole = str(int(whole))
+        return f"{whole}.{frac}" if dot else whole
+    return text if text else ""
+
+
+def _clean_series_name(value: str) -> str:
+    name = " ".join((value or "").split()).strip(" ,:;-–—'\"")
+    name = re.sub(r"(?i)^the\s+", "", name)
+    name = re.sub(r"(?i)\s+series$", "", name).strip(" ,:;-–—")
+    # Marketing adjectives are not a series name.
+    if name.lower() in {"hit", "bestselling", "best-selling", "popular"}:
+        return ""
+    if re.search(r"(?i)\b(?:edition|unabridged|abridged)\b", name):
+        return ""
+    return name
+
+
+def _series_from_text(text: str) -> tuple[str, str]:
+    """Explicit series statement in a title/description, or blanks."""
+    if not text:
+        return "", ""
+    patterns = (
+        # (Some Series, Book 7) / [Some Series Book 7]
+        (r"[\(\[]\s*([^\(\)\[\]]+?)(?:\s+series)?\s*,?\s+"
+         r"(?:book|volume|vol\.?)\s*(" + _POSITION + r")\s*[\)\]]",
+         (1, 2)),
+        # (Book 7 of the Some Series) / (Book Seven in Some Series)
+        (r"[\(\[]\s*(?:book|volume|vol\.?)\s*(" + _POSITION + r")"
+         r"\s+(?:of|in)\s+(?:the\s+)?([^\(\)\[\]]+?)(?:\s+series)?\s*[\)\]]",
+         (2, 1)),
+        # (Some Series #7)
+        (r"[\(\[]\s*([^\(\)\[\]]+?)(?:\s+series)?\s*#\s*("
+         + _POSITION + r")\s*[\)\]]", (1, 2)),
+        # Title: Some Series, Book 7
+        (r":\s*([^:]+?)(?:\s+series)?\s*,\s*"
+         r"(?:book|volume|vol\.?)\s*(" + _POSITION + r")\s*$",
+         (1, 2)),
+        # Description: Book 7 of the Some Series series.
+        (r"\b(?:book|volume|vol\.?)\s+(" + _POSITION + r")"
+         r"\s+(?:of|in)\s+(?:the\s+)?"
+         r"([A-Z][A-Za-z0-9'’.-]*"
+         r"(?:\s+(?:of|and|the|[A-Z][A-Za-z0-9'’.-]*)){0,6})"
+         r"\s+series\b", (2, 1)),
+        # Description: the Some Series series, Book 7.
+        (r"\b(?:the\s+)?([A-Z][A-Za-z0-9'’.-]*"
+         r"(?:\s+(?:of|and|the|[A-Z][A-Za-z0-9'’.-]*)){0,6})"
+         r"\s+series\s*,\s*(?:book|volume|vol\.?)\s+("
+         + _POSITION + r")\b", (1, 2)),
+    )
+    for pattern, (name_group, pos_group) in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if not match:
+            continue
+        name = _clean_series_name(match.group(name_group))
+        position = _normalise_series_position(match.group(pos_group))
+        if name and position:
+            return name, position
+    return "", ""
+
+
+def _extract_apple_series(book: dict, raw_title: str,
+                          description: str) -> tuple[str, str]:
+    """Series only from an explicit field/statement on this edition."""
+    name = ""
+    position = ""
+    for key in ("seriesName", "series_name"):
+        if book.get(key):
+            name = _clean_series_name(str(book[key]))
+            break
+    for key in ("seriesPosition", "series_position", "position"):
+        if book.get(key) not in (None, ""):
+            position = _normalise_series_position(book[key])
+            break
+    series = book.get("series")
+    if isinstance(series, dict):
+        name = name or _clean_series_name(str(series.get("name") or ""))
+        position = position or _normalise_series_position(
+            series.get("position"))
+    elif isinstance(series, list) and series:
+        first = series[0]
+        if isinstance(first, dict):
+            name = name or _clean_series_name(str(first.get("name") or ""))
+            position = position or _normalise_series_position(
+                first.get("position"))
+        elif isinstance(first, str):
+            found_name, found_pos = _series_from_text(first)
+            name = name or found_name
+            position = position or found_pos
+    elif isinstance(series, str):
+        found_name, found_pos = _series_from_text(series)
+        name = name or found_name
+        position = position or found_pos
+    if name and position:
+        return name, position
+    for text in (raw_title, description):
+        found_name, found_pos = _series_from_text(text)
+        if found_name and found_pos:
+            return found_name, found_pos
+    # A name without a position (or vice versa) is not enough to
+    # stamp series fields; leave both for manual entry.
+    return "", ""
+
+
+def _clean_apple_description(description: str) -> str:
+    """Apple descriptions contain light HTML; store plain text."""
+    text = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", description or "")
+    text = re.sub(r"(?i)</\s*p\s*>", "\n\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _apple_narrator(description: str) -> str:
+    """Only an explicit narration credit is reliable enough.
+
+    Apple has no narrator field in search results. A description
+    phrase such as "Narrated by Jane Doe." is usable; prose that
+    merely mentions a performer is not guessed at.
+    """
+    match = re.search(
+        r"\b(?:Narrated|Narration|Read|Performed)\s+by\s+"
+        r"([A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]*"
+        r"(?:\s+(?:and\s+)?[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]*){0,5})"
+        r"(?=\s*(?:\.|;|,|\n|$))",
+        description or "")
+    return match.group(1).strip().rstrip(".") if match else ""
+
+
+def _match_text(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value or "")
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    text = re.sub(r"^\s*\[\d+(?:\.\d+)?\]\s*", "", text)
+    text = text.replace("&", " and ")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    text = " ".join(text.split())
+    return re.sub(r"^(?:the|a|an)\s+", "", text)
+
+
+def _title_variants(title: str) -> list[str]:
+    cleaned = _clean_apple_title(title)
+    variants = [cleaned]
+    # A subtitle after a colon/dash is packaging as often as it is
+    # identity; compare the core title too.
+    core = re.split(r"\s*[:–—]\s*|\s+-\s+", cleaned, maxsplit=1)[0]
+    if core and core != cleaned:
+        variants.append(core)
+    return [_match_text(v) for v in variants if _match_text(v)]
+
+
+def _apple_title_score(query_title: str, candidate_title: str) -> float:
+    best = 0.0
+    for query in _title_variants(query_title):
+        for candidate in _title_variants(candidate_title):
+            if query == candidate:
+                return 1.0
+            ratio = difflib.SequenceMatcher(None, query, candidate).ratio()
+            q_tokens, c_tokens = set(query.split()), set(candidate.split())
+            containment = 0.0
+            if q_tokens and c_tokens:
+                overlap = len(q_tokens & c_tokens)
+                if c_tokens < q_tokens and overlap == len(c_tokens):
+                    # The query carries subtitle words the store
+                    # title omits.
+                    containment = 0.94 if len(c_tokens) >= 2 else 0.0
+                elif q_tokens < c_tokens and overlap == len(q_tokens):
+                    # Extra candidate words are only safe when they
+                    # are generic packaging. "Title Returns" is a
+                    # different book, not a subtitle variant.
+                    extra = c_tokens - q_tokens
+                    generic = {"a", "an", "the", "novel", "audiobook",
+                               "unabridged", "abridged", "edition"}
+                    containment = (0.94 if extra <= generic else
+                                   overlap / max(len(q_tokens),
+                                                 len(c_tokens)))
+                else:
+                    containment = overlap / max(len(q_tokens),
+                                                len(c_tokens))
+            best = max(best, ratio, containment)
+    return best
+
+
+def _apple_author_agrees(query_author: str, candidate_author: str) -> bool:
+    query = _match_text(query_author)
+    candidate = _match_text(candidate_author)
+    if not query:
+        return True
+    if not candidate:
+        return False
+    if query == candidate:
+        return True
+    q_tokens = {t for t in query.split() if len(t) > 1}
+    c_tokens = {t for t in candidate.split() if len(t) > 1}
+    if q_tokens and q_tokens <= c_tokens:
+        return True
+    # Surname agreement covers initial/full-name variations, but
+    # a shared surname alone does not make two authors the same.
+    q_parts, c_parts = query.split(), candidate.split()
+    if q_parts[-1] == c_parts[-1]:
+        if len(q_parts) == 1 or len(c_parts) == 1:
+            return True
+        q_first, c_first = q_parts[0], c_parts[0]
+        if q_first == c_first:
+            return True
+        if len(q_first) == 1 and c_first.startswith(q_first):
+            return True
+        if len(c_first) == 1 and q_first.startswith(c_first):
+            return True
+    return False
+
+
+def _apple_cover_url(book: dict) -> str:
+    url = (book.get("artworkUrl100") or book.get("artworkUrl60")
+           or "").strip()
+    # Apple artwork URLs carry their pixel size; ask for a cover
+    # large enough to embed rather than the 100px search thumbnail.
+    return re.sub(r"/\d+x\d+bb(?=\.)", "/600x600bb", url)
+
+
+def _apple_genres(book: dict) -> list[str]:
+    """Apple category names only — never series or store sections."""
+    values = []
+    primary = (book.get("primaryGenreName") or "").strip()
+    if primary:
+        values.append(primary)
+    raw = book.get("genres") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    for value in raw:
+        if isinstance(value, dict):
+            value = value.get("name") or ""
+        value = str(value or "").strip()
+        if value:
+            values.append(value)
+    genres = []
+    seen = set()
+    for value in values:
+        if value.lower() in {"books", "audiobooks"}:
+            continue
+        if value.lower() not in seen:
+            seen.add(value.lower())
+            genres.append(value)
+    return genres
+
+
+def _apple_raw_title(book: dict) -> str:
+    return (book.get("collectionName") or book.get("trackName")
+            or "").strip()
+
+
+def _normalise_apple(book: dict, edition: str = "audiobook") -> dict:
+    raw_title = _apple_raw_title(book)
+    description = _clean_apple_description(book.get("description") or "")
+    is_audiobook = edition == "audiobook"
+    narrator = _apple_narrator(description) if is_audiobook else ""
+    author = (book.get("artistName") or "").strip()
+    genres = _apple_genres(book)
+    series, series_position = _extract_apple_series(
+        book, raw_title, description)
+    runtime_seconds = None
+    if is_audiobook:
+        try:
+            millis = float(book.get("trackTimeMillis") or 0)
+        except (TypeError, ValueError):
+            millis = 0
+        if millis > 0:
+            runtime_seconds = millis / 1000.0
+    label = ("Found on Apple Books — not in Audible's catalog"
+             if is_audiobook else
+             "Found on Apple Books (ebook edition) — "
+             "not in Audible's catalog")
+    return {
+        "asin": "",
+        "apple_id": str(book.get("collectionId") or book.get("trackId")
+                        or ""),
+        "apple_edition": edition,
+        "title": _clean_apple_title(raw_title),
+        "subtitle": "",
+        "author": author,
+        "authors": author,
+        "narrator": narrator,
+        "narrators": narrator,
+        "series": series,
+        "series_position": series_position,
+        "genres": "; ".join(genres),
+        "genre": genres[0] if genres else "",
+        "year": str(book.get("releaseDate") or "")[:4],
+        "description": description,
+        "cover_url": _apple_cover_url(book),
+        "chapters": [],
+        "runtime_seconds": runtime_seconds,
+        "runtime_minutes": (runtime_seconds / 60.0
+                            if runtime_seconds else None),
+        "source": "apple-books",
+        "source_label": label,
+    }
+
+
+def _search_apple_media(title: str, author: str, duration_sec: float,
+                        media: str, log=None) -> dict:
+    query = " ".join(p for p in (title.strip(), author.strip()) if p)
+    resp = _logged_get(
+        log, APPLE_SEARCH_URL,
+        params={"term": query, "media": media, "limit": 25},
+        source="apple-books")
+    resp.raise_for_status()
+    data = _parse_json(log, resp, APPLE_SEARCH_URL, source="apple-books")
+    results = data.get("results") if isinstance(data, dict) else []
+    if not isinstance(results, list):
+        results = []
+    if log is not None:
+        log("INFO", f"apple-books {media} response: HTTP "
+                    f"{resp.status_code}, {len(results)} result(s) "
+                    f"for '{query}'")
+
+    duration = float(duration_sec or 0)
+    scored = []
+    for raw in results:
+        if not isinstance(raw, dict) or not _apple_raw_title(raw):
+            continue
+        candidate = _normalise_apple(raw, edition=media)
+        title_score = _apple_title_score(title, _apple_raw_title(raw))
+        if title_score < 0.88:
+            continue
+        if not _apple_author_agrees(author, candidate["author"]):
+            continue
+        runtime = candidate.get("runtime_seconds") or 0
+        runtime_gap = 0.0
+        if duration > 0 and runtime:
+            runtime_gap = abs(float(runtime) - duration) / duration
+            if runtime_gap > 0.25:
+                continue
+        scored.append((title_score, -runtime_gap, candidate))
+    if not scored:
+        if log is not None:
+            log("INFO", f"apple-books {media}: no confident match")
+        raise ValueError(
+            f"apple-books {media}: no confident match for title '{title}'")
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen = scored[0][2]
+    if log is not None:
+        log("INFO", f"apple-books {media} match: '{chosen['title']}' by "
+                    f"{chosen['author']} (title score "
+                    f"{scored[0][0]:.2f})")
+    return chosen
+
+
+def search_apple_books(title: str, author: str = "",
+                       duration_sec: float = 0, log=None) -> dict:
+    """Search Apple Books for one confident match.
+
+    Audiobook edition first; if that produces no confident match,
+    the ebook edition is tried for the shared book fields. Both
+    rungs use the same title/author safety bar (and the runtime
+    guard when an audiobook runtime is known).
+    """
+    if not title:
+        raise ValueError("No title supplied for Apple Books search")
+    failures = []
+    for media in ("audiobook", "ebook"):
+        try:
+            return _search_apple_media(
+                title, author, duration_sec, media, log)
+        except Exception as exc:  # noqa: BLE001 - try the next rung
+            failures.append(exc)
+            if log is not None and media == "audiobook":
+                log("INFO", "apple-books audiobook rung did not "
+                            "produce a match; trying ebook edition")
+    raise failures[-1]
+
+
+def search_with_apple_fallback(title: str, author: str = "",
+                               duration_sec: float = 0,
+                               api_url: str = DEFAULT_API_URL,
+                               log=None) -> dict:
+    """Interactive lookup: audnexus, then Apple only on no-match.
+
+    Batch/library code must call search_best/search_all directly;
+    this wrapper is intentionally only for the user-triggered
+    Look up flow. If Apple also misses or fails, the original
+    audnexus no-match error is re-raised so the manual-fields
+    outcome is unchanged.
+    """
+    try:
+        return search(title, author, api_url, log)
+    except AudnexusNoMatchError as audnexus_exc:
+        if log is not None:
+            log("INFO", "audnexus has no match; trying Apple Books "
+                        "as the secondary catalog")
+        try:
+            return search_apple_books(title, author, duration_sec, log)
+        except Exception as apple_exc:  # noqa: BLE001 - preserve outcome
+            if log is not None:
+                log("INFO", f"apple-books fallback did not produce a "
+                            f"match: {type(apple_exc).__name__}: {apple_exc}")
+            raise audnexus_exc
