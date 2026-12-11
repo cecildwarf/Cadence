@@ -36,7 +36,7 @@ import shutil
 import subprocess
 import tempfile
 
-AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav"}
+AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav", ".opus"}
 
 
 class BuildError(Exception):

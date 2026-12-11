@@ -30,7 +30,7 @@ from __future__ import annotations
 import os
 import re
 
-AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav"}
+AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav", ".opus"}
 
 # Stage label -> (low %, high %) of the overall 0-100 bar.
 STAGE_RANGES = {

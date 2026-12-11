@@ -1,14 +1,15 @@
-"""Browse Refresh tidy-up: truly-empty folders are removed, the count
-is reported, and anything holding anything is never touched.
+"""Browse Refresh tidy-up: folders whose book is gone are removed,
+the count is reported, and anything that could be content stays.
 
-'Empty' means literally nothing inside — not just 'no audio files'.
-A folder holding only a cover, a notes file, or a subfolder stays.
-The only exception is regenerable OS junk (.DS_Store, Thumbs.db,
-desktop.ini), which does not count as contents. Direct children of
-the browsed folder only; plain navigation (no tidy param) deletes
-nothing.
+A folder is removed when nothing but book leftovers remains in it
+— cover art, .nfo/.txt notes, playlists (TIDY_LEFTOVER_EXTS) plus
+regenerable OS junk — recursively, bottom-up, so an author folder
+whose book folders all emptied cleans up in the same pass. A
+folder holding audio at any depth, or any non-leftover file, is
+never touched. Plain navigation (no tidy param) deletes nothing.
 """
 import os
+import subprocess
 import sys
 
 import pytest
@@ -77,10 +78,15 @@ def test_navigation_without_tidy_removes_nothing(client):
     inbox = tmp_path / "inbox"
     empty = inbox / "Empty Book"
     empty.mkdir()
+    leftover = inbox / "Leftover Book"
+    leftover.mkdir()
+    (leftover / "cover.jpg").touch()
     body = _browse(c, inbox)
     assert body["tidy"] == {"removed": [], "count": 0}
     assert empty.exists()
-    assert [e["name"] for e in body["entries"]] == ["Empty Book"]
+    assert leftover.exists()
+    assert [e["name"] for e in body["entries"]] == \
+        ["Empty Book", "Leftover Book"]
 
 
 def test_folder_with_audio_file_is_kept(client):
@@ -94,28 +100,97 @@ def test_folder_with_audio_file_is_kept(client):
     assert book.exists()
 
 
-def test_folder_with_only_a_cover_is_kept(client):
+def test_folder_with_audio_at_depth_is_kept(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    disc = inbox / "Has Audio Deep" / "Disc 1"
+    disc.mkdir(parents=True)
+    (disc / "ch01.mp3").touch()
+    (inbox / "Has Audio Deep" / "cover.jpg").touch()
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"]["count"] == 0
+    assert (disc / "ch01.mp3").exists()
+    assert (inbox / "Has Audio Deep" / "cover.jpg").exists()
+
+
+def test_folder_with_only_a_cover_is_removed(client):
+    """FLIPPED 2026-12-11 (Cecil): this used to assert a cover-only
+    folder is kept — the old 'literally empty only' rule. A cover
+    with no audio is exactly the processed-book leftover he wants
+    Refresh to clean up, so the folder now goes, cover and all."""
     c, tmp_path = client
     inbox = tmp_path / "inbox"
     book = inbox / "Cover Only"
     book.mkdir()
     (book / "cover.jpg").touch()
     body = _browse(c, inbox, tidy=True)
-    assert body["tidy"]["count"] == 0
-    assert book.exists()
-    assert (book / "cover.jpg").exists()
+    assert body["tidy"] == {"removed": ["Cover Only"], "count": 1}
+    assert not book.exists()
 
 
-def test_folder_with_a_subfolder_is_kept_and_nested_empty_untouched(client):
+def test_leftover_only_folder_removed_and_leftovers_logged(client):
     c, tmp_path = client
     inbox = tmp_path / "inbox"
-    book = inbox / "Has Subfolder"
-    nested = book / "Disc 1"
-    nested.mkdir(parents=True)
+    book = inbox / "01. Horus Rising"
+    book.mkdir()
+    for name in ("cover.jpg", "book.nfo", "notes.txt"):
+        (book / name).touch()
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"] == {"removed": ["01. Horus Rising"], "count": 1}
+    assert not book.exists()
+    log_text = (tmp_path / "data" / "logs" / "app.log") \
+        .read_text(encoding="utf-8")
+    for name in ("cover.jpg", "book.nfo", "notes.txt"):
+        assert name in log_text
+
+
+@pytest.mark.parametrize("keeper", ["book.pdf", "book.epub", "book.zip",
+                                    "book.srt", "book.aax", "book.xyz"])
+def test_folder_with_a_keeper_file_is_kept(client, keeper):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    book = inbox / "Keeper Book"
+    book.mkdir()
+    (book / "cover.jpg").touch()
+    (book / keeper).touch()
     body = _browse(c, inbox, tidy=True)
     assert body["tidy"]["count"] == 0
     assert book.exists()
-    assert nested.exists()
+    assert (book / "cover.jpg").exists()
+    assert (book / keeper).exists()
+
+
+def test_nested_empty_folders_removed_bottom_up(client):
+    """REWRITTEN 2026-12-11: this used to assert a folder with an
+    empty subfolder is kept untouched (the old no-recursion rule).
+    Tidy now recurses bottom-up, so both go in one Refresh."""
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    nested = inbox / "Has Subfolder" / "Disc 1"
+    nested.mkdir(parents=True)
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"]["removed"] == [
+        os.path.join("Has Subfolder", "Disc 1"), "Has Subfolder"]
+    assert body["tidy"]["count"] == 2
+    assert not (inbox / "Has Subfolder").exists()
+
+
+def test_author_folder_cleans_up_when_book_folders_empty(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    author = inbox / "Dan Abnett"
+    (author / "01. Horus Rising").mkdir(parents=True)
+    book_two = author / "02. False Gods"
+    book_two.mkdir()
+    (book_two / "cover.jpg").touch()
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"]["removed"] == [
+        os.path.join("Dan Abnett", "01. Horus Rising"),
+        os.path.join("Dan Abnett", "02. False Gods"),
+        "Dan Abnett",
+    ]
+    assert body["tidy"]["count"] == 3
+    assert not author.exists()
 
 
 def test_folder_with_only_ds_store_is_removed(client):
@@ -141,11 +216,44 @@ def test_browsed_folder_itself_is_never_removed(client):
 def test_inbox_and_output_roots_are_protected(client):
     c, tmp_path = client
     # Browse the parent of the inbox: the inbox and output dirs are
-    # direct children, both empty, and must both survive.
+    # direct children, both empty, and must both survive. The app
+    # data dir (logs, jobs, settings) sits there too and must not
+    # be reached into either.
     body = _browse(c, tmp_path, tidy=True)
     assert body["tidy"]["count"] == 0
     assert (tmp_path / "inbox").exists()
     assert (tmp_path / "out").exists()
+    assert (tmp_path / "data" / "logs" / "app.log").exists()
+
+
+def test_protected_root_nested_under_browsed_folder_not_entered(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    # Processed and Review default to folders inside the inbox;
+    # tidy browsing the inbox must never reach into them.
+    (inbox / "Processed" / "Empty Sub").mkdir(parents=True)
+    (inbox / "Review" / "Empty Sub").mkdir(parents=True)
+    (inbox / "Empty Book").mkdir()
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"] == {"removed": ["Empty Book"], "count": 1}
+    assert (inbox / "Processed" / "Empty Sub").exists()
+    assert (inbox / "Review" / "Empty Sub").exists()
+
+
+def test_ancestor_of_protected_root_is_kept(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    processed = inbox / "Archive" / "Processed"
+    (processed / "Empty Sub").mkdir(parents=True)
+    (inbox / "Archive" / "Empty Book").mkdir()
+    app_mod.SETTINGS["processed_dir"] = str(processed)
+    body = _browse(c, inbox, tidy=True)
+    # The empty sibling cleans up; Archive itself survives because
+    # it contains the Processed root, which is never entered.
+    assert body["tidy"]["removed"] == [
+        os.path.join("Archive", "Empty Book")]
+    assert (inbox / "Archive").exists()
+    assert (processed / "Empty Sub").exists()
 
 
 def test_folder_with_a_live_job_is_skipped(client):
@@ -158,6 +266,87 @@ def test_folder_with_a_live_job_is_skipped(client):
     body = _browse(c, inbox, tidy=True)
     assert body["tidy"]["count"] == 0
     assert empty.exists()
+
+
+def test_inside_and_ancestor_of_live_job_folder_are_kept(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    book = inbox / "Author" / "Queued Book"
+    (book / "Disc 1").mkdir(parents=True)
+    (inbox / "Empty Sibling").mkdir()
+    app_mod.save_job({"id": "job1", "folder": str(book),
+                      "status": "building",
+                      "created": "2026-12-04T00:00:00"})
+    body = _browse(c, inbox, tidy=True)
+    # Only the unrelated empty folder goes: the job's folder, the
+    # empty folder inside it, and its Author ancestor all survive.
+    assert body["tidy"] == {"removed": ["Empty Sibling"], "count": 1}
+    assert (book / "Disc 1").exists()
+    assert (inbox / "Author").exists()
+
+
+def test_symlinks_and_hidden_folders_are_protected(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.symlink(elsewhere, inbox / "Linked Empty")
+    (inbox / ".hidden").mkdir()
+    (inbox / "Author" / ".hidden").mkdir(parents=True)
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"]["count"] == 0
+    assert os.path.islink(inbox / "Linked Empty")
+    assert elsewhere.exists()
+    assert (inbox / ".hidden").exists()
+    assert (inbox / "Author" / ".hidden").exists()
+
+
+def test_opus_folder_counted_as_audio_and_kept(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    book = inbox / "Percy Jackson"
+    book.mkdir()
+    (book / "Lightning Thief.opus").touch()
+    body = _browse(c, inbox, tidy=True)
+    assert body["tidy"]["count"] == 0
+    assert book.exists()
+    entry = [e for e in body["entries"] if e["name"] == "Percy Jackson"][0]
+    assert entry["audio_files"] == 1
+
+
+def test_opus_folder_is_found_by_the_build_scan(client):
+    """The inbox build collects inputs with the same AUDIO_EXTS the
+    Browse count uses, so an .opus folder queued from Browse is
+    actually found and probed, not silently ignored."""
+    _c, tmp_path = client
+    book = tmp_path / "inbox" / "Opus Book"
+    book.mkdir()
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=2",
+                    "-c:a", "libopus", "-b:a", "96k",
+                    str(book / "ch01.opus")],
+                   check=True, timeout=120)
+    files = app_mod.scan_folder(str(book), "job-opus")
+    assert [f["name"] for f in files] == ["ch01.opus"]
+    assert files[0]["codec"] == "opus"
+
+
+def test_other_files_count_explains_surviving_folder(client):
+    c, tmp_path = client
+    inbox = tmp_path / "inbox"
+    book = inbox / "Keeper Book"
+    book.mkdir()
+    (book / "cover.jpg").touch()
+    (book / "book.pdf").touch()
+    junk = inbox / "Junk Only"
+    junk.mkdir()
+    (junk / ".DS_Store").touch()
+    body = _browse(c, inbox)
+    entries = {e["name"]: e for e in body["entries"]}
+    assert entries["Keeper Book"]["audio_files"] == 0
+    assert entries["Keeper Book"]["other_files"] == 2
+    # OS junk is not content and does not count as "other".
+    assert entries["Junk Only"]["other_files"] == 0
 
 
 def test_count_reports_multiple_removed(client):
@@ -182,3 +371,7 @@ def test_tidy_report_is_a_quiet_status_line_not_a_banner():
     assert "No empty folders found" not in js
     # Zero removed clears the line; only a non-zero count writes text.
     assert 'tidyMsg.textContent = (tidy && n > 0)' in js
+    # A surviving 0-audio folder explains itself with an other-files
+    # count, shown only in that case.
+    assert "e.audio_files === 0 && e.other_files > 0" in js
+    assert '" other file(s)"' in js

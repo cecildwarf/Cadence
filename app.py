@@ -132,7 +132,7 @@ DEFAULTS = {
     "categories": os.environ.get("CATEGORIES", ""),
 }
 
-AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav"}
+AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav", ".opus"}
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
@@ -1291,7 +1291,7 @@ def _create_job_record(folder: str) -> tuple[dict, str]:
     if not files:
         raise ValueError(
             f"No audio files found in {folder}. "
-            f"Check the folder contains mp3/m4a/m4b/flac files.")
+            f"Check the folder contains mp3/m4a/m4b/flac/opus files.")
     result = auto_sort(files)
     # Default chapter title: "Chapter 1", "Chapter 2", ... by
     # confirmed position. The title is only the .m4b chapter label
@@ -1813,20 +1813,43 @@ def plex_test_api():
 # only these counts as empty, and they go with it when it is removed.
 TIDY_JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
+# Book leftovers: what stays behind when a processed book's audio
+# moves to its correct location — cover art, info files, playlists.
+# A folder holding only these (plus OS junk, plus subfolders that
+# are themselves empty/leftover-only) is cleaned up on Refresh.
+# Anything else — an unknown extension, a .pdf/.epub/.zip/.srt/.aax
+# — keeps the folder exactly as it is. When in doubt, keep.
+TIDY_LEFTOVER_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+    ".nfo", ".txt", ".cue", ".log", ".m3u", ".m3u8", ".opf",
+}
+
+
+def _is_leftover_file(name: str) -> bool:
+    """True when ``name`` is OS junk or a book leftover — a file
+    that means nothing once the book's audio is gone."""
+    return name in TIDY_JUNK_NAMES or \
+        os.path.splitext(name)[1].lower() in TIDY_LEFTOVER_EXTS
+
 
 def _tidy_empty_folders(target: str) -> list[str]:
-    """Delete truly-empty direct subfolders of ``target``.
+    """Delete folders under ``target`` whose book is gone.
 
-    'Empty' means literally nothing inside — a folder holding any
-    file (audio or not) or any subfolder is never touched. The
-    only exception is the regenerable OS junk in TIDY_JUNK_NAMES,
-    which does not count as contents. Direct children only: no
-    recursion, never the browsed folder itself, never the
-    inbox/output/Processed/Review roots, never a folder a live job
-    references, never symlinks or hidden folders. Returns the
-    removed folder names.
+    A folder is removed when nothing but book leftovers remains
+    in it (see TIDY_LEFTOVER_EXTS, plus regenerable OS junk),
+    recursively: subfolders are tidied bottom-up first, so an
+    author folder whose book folders all emptied cleans up in
+    the same pass. A folder holding audio at any depth, or any
+    file that is not a leftover, is never touched.
+
+    Guards at every level: never the browsed folder itself, never
+    a protected root (inbox/output/temp/Processed/Review/media
+    root/app data) or an ancestor of one, never descend into a
+    protected root, never a live job's folder, an ancestor of
+    one, or anything inside one, never symlinks or hidden
+    dot-folders. Returns the removed folders' paths relative to
+    ``target``, children before parents.
     """
-    removed: list[str] = []
     protected = set()
     for key in ("inbox_dir", "output_dir", "temp_dir"):
         val = (SETTINGS.get(key) or "").strip()
@@ -1842,11 +1865,84 @@ def _tidy_empty_folders(target: str) -> list[str]:
     root = mounted_root()
     if root:
         protected.add(os.path.realpath(root))
+    if DATA_DIR:
+        # The app's own data (jobs, settings, logs): managed
+        # content, same class as temp — tidy never reaches in.
+        protected.add(os.path.realpath(DATA_DIR))
     live_folders = set()
     for job in list_jobs():
         if job.get("status") in ACTIVE_JOB_STATUSES and job.get("folder"):
-            live_folders.add(os.path.normpath(job["folder"]))
             live_folders.add(os.path.realpath(job["folder"]))
+    target_real = os.path.realpath(target)
+    removed: list[str] = []
+
+    def _may_descend(full_real: str) -> bool:
+        """False when tidy must not enter this folder at all: it
+        is a protected root, or it is / sits inside a live job's
+        folder."""
+        if full_real in protected:
+            return False
+        return not any(_is_inside(live, full_real)
+                       for live in live_folders)
+
+    def _may_delete(full_real: str) -> bool:
+        """False when this folder itself must survive even if it
+        ends up empty: a protected root or an ancestor of one, a
+        live job's folder or an ancestor of one."""
+        if full_real in protected:
+            return False
+        if any(_is_inside(full_real, root) for root in protected):
+            return False
+        if any(_is_inside(full_real, live) for live in live_folders):
+            return False
+        return True
+
+    def _tidy_folder(folder: str) -> None:
+        """Tidy subfolders bottom-up, then remove ``folder``
+        itself if only leftovers remain in it."""
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return
+        for name in names:
+            if name.startswith("."):
+                continue
+            full = os.path.join(folder, name)
+            if os.path.islink(full) or not os.path.isdir(full):
+                continue
+            if not _may_descend(os.path.realpath(full)):
+                continue
+            _tidy_folder(full)
+        if not _may_delete(os.path.realpath(folder)):
+            return
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            return
+        leftovers = []
+        for entry in entries:
+            full = os.path.join(folder, entry)
+            if os.path.isdir(full):
+                return  # a subfolder survived (or a dir symlink)
+            if not _is_leftover_file(entry):
+                return  # keeper file — folder stays exactly as is
+            leftovers.append(entry)
+        rel = os.path.relpath(folder, target_real)
+        try:
+            for entry in leftovers:
+                os.remove(os.path.join(folder, entry))
+            os.rmdir(folder)
+        except OSError as exc:
+            flog.log_warn(None, "browse", f"Tidy skipped {rel}: {exc}")
+            return
+        removed.append(rel)
+        real_leftovers = sorted(e for e in leftovers
+                                if e not in TIDY_JUNK_NAMES)
+        detail = f" (leftovers: {', '.join(real_leftovers)})" \
+            if real_leftovers else ""
+        flog.log_info(None, "browse",
+                      f"Tidy removed empty folder: {rel}{detail}")
+
     try:
         names = sorted(os.listdir(target))
     except OSError:
@@ -1857,26 +1953,9 @@ def _tidy_empty_folders(target: str) -> list[str]:
         full = os.path.join(target, name)
         if os.path.islink(full) or not os.path.isdir(full):
             continue
-        if os.path.realpath(full) in protected:
+        if not _may_descend(os.path.realpath(full)):
             continue
-        if (os.path.normpath(full) in live_folders
-                or os.path.realpath(full) in live_folders):
-            continue
-        try:
-            entries = os.listdir(full)
-        except OSError:
-            continue
-        if [e for e in entries if e not in TIDY_JUNK_NAMES]:
-            continue
-        try:
-            for entry in entries:
-                os.remove(os.path.join(full, entry))
-            os.rmdir(full)
-        except OSError as exc:
-            flog.log_warn(None, "browse", f"Tidy skipped {name}: {exc}")
-            continue
-        removed.append(name)
-        flog.log_info(None, "browse", f"Tidy removed empty folder: {name}")
+        _tidy_folder(full)
     return removed
 
 
@@ -1901,9 +1980,10 @@ def browse():
     if root and not _is_inside(root, parent):
         parent = root
     # Refresh tidy-up (tidy=1, only from the Browse Refresh button):
-    # remove truly-empty direct subfolders first, so the listing
-    # below already reflects the tidied state. Plain navigation
-    # (no tidy param) never deletes anything.
+    # remove folders whose book is gone (empty or leftover-only,
+    # recursively) first, so the listing below already reflects
+    # the tidied state. Plain navigation (no tidy param) never
+    # deletes anything.
     removed = _tidy_empty_folders(target) \
         if request.args.get("tidy", "") == "1" else []
     entries = []
@@ -1911,10 +1991,16 @@ def browse():
     for name in sorted(os.listdir(target)):
         full = os.path.join(target, name)
         if os.path.isdir(full):
-            count = sum(1 for _r, _d, fs in os.walk(full)
-                        for f in fs if os.path.splitext(f)[1].lower() in AUDIO_EXTS)
+            audio = other = 0
+            for _r, _d, fs in os.walk(full):
+                for f in fs:
+                    if os.path.splitext(f)[1].lower() in AUDIO_EXTS:
+                        audio += 1
+                    elif f not in TIDY_JUNK_NAMES:
+                        other += 1
             entries.append({"name": name, "type": "folder", "path": full,
-                            "rel": full, "audio_files": count})
+                            "rel": full, "audio_files": audio,
+                            "other_files": other})
         elif os.path.splitext(name)[1].lower() in AUDIO_EXTS:
             direct_audio += 1
             entries.append({"name": name, "type": "file", "path": full,

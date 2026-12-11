@@ -29,7 +29,7 @@ import shutil
 import build as build_mod
 from plex_output import sanitise
 
-AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav"}
+AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".flac", ".aac", ".ogg", ".wav", ".opus"}
 DURATION_TOLERANCE_PCT = 2.0
 
 

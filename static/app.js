@@ -322,9 +322,14 @@
         const routing = e.audio_files === 1 ? "1 file → will auto-queue"
           : e.audio_files === 0 ? "No audio files here"
           : e.audio_files + " files → review order first";
+        // A surviving 0-audio folder explains itself: whatever is
+        // still in there is not audio (and not a mere leftover, or
+        // Refresh would have tidied it away).
+        const other = (e.audio_files === 0 && e.other_files > 0)
+          ? " · " + e.other_files + " other file(s)" : "";
         li.innerHTML = "<label class='checkrow'><input type='checkbox' class='pick' data-rel='" + esc(entryPath) + "' data-kind='folder'> "
           + "<span class='filename'>📁 " + esc(e.name) + "</span></label>"
-          + "<div class='meta-line'>" + e.audio_files + " audio file(s) · " + esc(routing) + "</div>"
+          + "<div class='meta-line'>" + e.audio_files + " audio file(s) · " + esc(routing) + other + "</div>"
           + "<div class='row'><button class='secondary'>Open</button>"
           + "<button data-start='1'>▶ Start book from this folder</button></div>";
         li.querySelector("button.secondary").addEventListener("click", () => { browsePath = entryPath; loadBrowse(); });
