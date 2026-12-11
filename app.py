@@ -2005,6 +2005,14 @@ def browse():
             direct_audio += 1
             entries.append({"name": name, "type": "file", "path": full,
                             "rel": full, "size": os.path.getsize(full)})
+    # Loose single files first, folders after: single files are
+    # the quick wins to process first, and hunting for them
+    # interleaved alphabetically among the folders is friction. A stable partition: alphabetical order within each
+    # group is exactly as before, so a folders-only or files-only
+    # listing is unchanged. "Queue all" follows list order, so it
+    # queues the single files first too.
+    entries = ([e for e in entries if e["type"] == "file"]
+               + [e for e in entries if e["type"] == "folder"])
     return jsonify({"ok": True, "path": target, "inbox": SETTINGS["inbox_dir"],
                     "root": root or "/", "parent": parent,
                     "audio_files": direct_audio, "entries": entries,

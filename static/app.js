@@ -314,9 +314,27 @@
     browseEntries = data.entries || [];
     list.innerHTML = "";
     if (!browseEntries.length) list.innerHTML = "<li class='entry'>Empty folder — nothing here yet.</li>";
+    // Loose single files come first (the backend partitions them
+    // ahead of the folders) and stand out: a heading over each
+    // group and an accent card + pill on every file. Headings
+    // only appear when there is at least one loose file — a
+    // folders-only listing looks exactly as it always has.
+    const fileCount = browseEntries.filter((e) => e.type === "file").length;
+    const folderCount = browseEntries.length - fileCount;
+    const headingShown = {};
+    const addHeading = (key, text) => {
+      if (headingShown[key]) return;
+      headingShown[key] = true;
+      const h = document.createElement("li");
+      h.className = "browse-heading";
+      h.textContent = text;
+      list.appendChild(h);
+    };
     browseEntries.forEach((e) => {
+      if (fileCount > 0 && e.type === "file") addHeading("files", "Single files (" + fileCount + ")");
+      if (fileCount > 0 && e.type === "folder") addHeading("folders", "Folders (" + folderCount + ")");
       const li = document.createElement("li");
-      li.className = "entry";
+      li.className = e.type === "file" ? "entry entry-file" : "entry";
       const entryPath = e.path || e.rel;
       if (e.type === "folder") {
         const routing = e.audio_files === 1 ? "1 file → will auto-queue"
@@ -336,6 +354,7 @@
         li.querySelector("[data-start]").addEventListener("click", () => startJob(entryPath));
       } else {
         li.innerHTML = "<label class='checkrow'><input type='checkbox' class='pick' data-rel='" + esc(entryPath) + "' data-kind='file'> "
+          + "<span class='badge single-file'>Single file</span>"
           + "<span class='filename'>🎵 " + esc(e.name) + "</span></label>"
           + "<div class='meta-line'>" + (e.size / 1e6).toFixed(1) + " MB · 1 file → will auto-queue</div>"
           + "<div class='row'><button data-queue-file='1'>▶ Queue this file</button></div>";

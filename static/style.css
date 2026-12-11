@@ -126,6 +126,23 @@ li.entry, li.filerow, li.jobrow {
   border-radius: var(--radius); padding: 12px; margin: 8px 0;
 }
 li.filerow.dragging { opacity: .5; border-color: var(--accent2); }
+/* Browse: loose single files sort ahead of the folders and stand
+   out — accent border, purple-tinted card, a thick accent bar
+   down the left edge — so they read at a glance while scrolling
+   the folder books. The group headings are small and muted;
+   labels only. */
+li.entry-file {
+  border-color: var(--accent); background: #241f3d;
+  box-shadow: inset 4px 0 0 var(--accent);
+}
+li.browse-heading {
+  color: var(--muted); font-size: 15px; font-weight: 700;
+  margin: 18px 0 2px;
+}
+.badge.single-file {
+  background: var(--accent); color: #fff;
+  margin-right: 0; white-space: nowrap; flex: 0 0 auto;
+}
 /* A finger on a file row is scrolling, never dragging: let the
    browser own vertical touch scrolling on file rows. */
 li.filerow { touch-action: pan-y; }
