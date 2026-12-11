@@ -3452,6 +3452,63 @@ def review_audio_api(job_id):
     return send_file(review_path, mimetype="audio/mp4", conditional=True)
 
 
+SOURCE_AUDIO_MIMETYPES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".m4b": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+}
+
+
+@app.route("/api/review/<job_id>/source-audio/<int:index>")
+def review_source_audio_api(job_id, index):
+    """Stream one recorded source file for a held job.
+
+    The reviewer can compare the held output with the original
+    audio. Only the job's recorded ``files`` list can be addressed,
+    by index; no caller-supplied path is accepted. The resolved
+    file must remain under the mounted media root when one is
+    configured (the normal Docker deployment). Range requests work
+    so a phone browser can seek to the end.
+    """
+    safe_id = "".join(c for c in job_id if c.isalnum() or c in "-_")
+    job = load_job(safe_id) if safe_id else None
+    if job is None:
+        return jsonify({"ok": False, "error": f"Job {job_id} not found"}), 404
+    if job.get("status") != "needs_health_review":
+        return jsonify({"ok": False,
+                        "error": f"Job is {job.get('status')} — only a held "
+                                 f"job has audio to listen to."}), 404
+    files = job.get("files") or []
+    if not isinstance(files, list) or index < 0 or index >= len(files):
+        return jsonify({"ok": False,
+                        "error": "Source file not found for this job."}), 404
+    entry = files[index]
+    source_path = entry.get("path") if isinstance(entry, dict) else ""
+    if not source_path or not isinstance(source_path, str):
+        return jsonify({"ok": False,
+                        "error": "Source file not found for this job."}), 404
+    root = mounted_root()
+    if root and not _is_inside(root, source_path):
+        return jsonify({"ok": False,
+                        "error": "Refusing: source file is outside the "
+                                 "mounted media folder."}), 403
+    ext = os.path.splitext(source_path)[1].lower()
+    mimetype = SOURCE_AUDIO_MIMETYPES.get(ext)
+    if mimetype is None:
+        return jsonify({"ok": False,
+                        "error": "Refusing: recorded source is not an "
+                                 "audio file."}), 403
+    if not os.path.isfile(source_path):
+        return jsonify({"ok": False,
+                        "error": "Source file is gone."}), 404
+    return send_file(source_path, mimetype=mimetype, conditional=True)
+
+
 @app.route("/api/jobs/<job_id>/health")
 def job_health_api(job_id):
     job = load_job(job_id)

@@ -2,11 +2,13 @@
 
 GET /api/review/<job_id>/audio streams the held file so the
 reviewer can hear its beginning and end before approving or
-rejecting it. Only a job held for health review, only a file
-inside the Review folder, and Range requests work (iOS Safari
-needs them to seek and read the duration). The review card
-carries a native <audio> element plus "Hear the start" /
-"Hear the end" buttons.
+rejecting it. GET /api/review/<job_id>/source-audio/<index>
+streams a recorded original for comparison. Only a job held for
+health review, only the held file inside the Review folder or a
+recorded source inside the mounted media folder, and Range
+requests work (iOS Safari needs them to seek and read duration).
+The review card carries labelled native <audio> players plus
+"Hear the start" / "Hear the end" buttons for both files.
 """
 import json
 import os
@@ -177,11 +179,85 @@ def test_range_request_returns_206_with_content_range(client, tmp_path):
     assert len(resp.data) == 100
 
 
+def test_source_audio_streams_recorded_file_by_index(client, tmp_path):
+    c, _ = client
+    _job, _review_path, source = _held_job(client, tmp_path, nfiles=2)
+    second = source / "Held Book 02.mp3"
+    resp = c.get("/api/review/heldjob01/source-audio/1")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.mimetype == "audio/mpeg", resp.headers.get("Content-Type")
+    assert resp.data == second.read_bytes()
+
+
+def test_source_audio_range_request_returns_206(client, tmp_path):
+    c, _ = client
+    _held_job(client, tmp_path)
+    resp = c.get("/api/review/heldjob01/source-audio/0",
+                 headers={"Range": "bytes=0-99"})
+    assert resp.status_code == 206, resp.get_data(as_text=True)
+    assert resp.headers["Content-Range"].startswith("bytes 0-99/")
+    assert len(resp.data) == 100
+
+
+def test_source_audio_job_not_held_is_refused(client, tmp_path):
+    c, _ = client
+    _held_job(client, tmp_path)
+    _rewrite_job(tmp_path, status="done")
+    resp = c.get("/api/review/heldjob01/source-audio/0")
+    assert resp.status_code == 404, resp.get_data(as_text=True)
+    assert "only a held" in resp.get_json()["error"]
+
+
+def test_source_audio_out_of_range_index_is_refused(client, tmp_path):
+    c, _ = client
+    _held_job(client, tmp_path, nfiles=2)
+    resp = c.get("/api/review/heldjob01/source-audio/2")
+    assert resp.status_code == 404, resp.get_data(as_text=True)
+    assert resp.get_json()["ok"] is False
+
+
+def test_source_audio_outside_media_root_is_refused(
+        client, tmp_path, monkeypatch):
+    c, _ = client
+    job, _review_path, _source = _held_job(client, tmp_path)
+    outside = tmp_path / "outside.mp3"
+    _tone(str(outside))
+    files = [dict(job["files"][0], path=str(outside))]
+    _rewrite_job(tmp_path, files=files)
+    monkeypatch.setenv("MOUNTED_ROOT", str(tmp_path / "inbox"))
+    resp = c.get("/api/review/heldjob01/source-audio/0")
+    assert resp.status_code == 403, resp.get_data(as_text=True)
+    assert "outside" in resp.get_json()["error"]
+
+
+def test_source_audio_missing_file_returns_plain_404(client, tmp_path):
+    c, _ = client
+    _job, _review_path, source = _held_job(client, tmp_path)
+    os.remove(source / "Held Book 01.mp3")
+    resp = c.get("/api/review/heldjob01/source-audio/0")
+    assert resp.status_code == 404, resp.get_data(as_text=True)
+    assert resp.get_json() == {"ok": False, "error": "Source file is gone."}
+
+
 def test_review_card_has_audio_player_and_hear_buttons():
     js = open(os.path.join(ROOT, "static/app.js")).read()
     review = js.split("async function loadReview(")[1].split("function fmtAge")[0]
     assert "<audio controls preload='metadata'" in review
     assert "/api/review/" in review and "/audio" in review
+    assert "data-listen='new'" in review
+    assert "<div class='listen-label'>New file</div>" in review
+    assert "data-listen='source'" in review
+    assert "<div class='listen-label'>Source file</div>" in review
+    assert "/source-audio/" in review
+    # Multi-file sources: start uses index 0, end uses the last
+    # recorded index. A single-file source has only index 0, so
+    # both buttons wire to that same element.
+    assert "data-source-index='0'" in review
+    assert "const lastSourceIndex = sourceFiles.length - 1;" in review
+    assert "data-source-index='\" + lastSourceIndex" in review
+    assert "sourceBase + lastSourceIndex" in review
+    assert "sourceFiles.length > 1" in review
+    assert "pauseOtherAudio" in review
     assert "Hear the start" in review
     assert "Hear the end" in review
     assert "data-hear-start" in review and "data-hear-end" in review
@@ -190,3 +266,4 @@ def test_review_card_has_audio_player_and_hear_buttons():
     assert "duration" in review and "- 30" in review
     css = open(os.path.join(ROOT, "static/style.css")).read()
     assert ".listen audio" in css
+    assert ".listen-label" in css

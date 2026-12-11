@@ -893,6 +893,28 @@
       const li = document.createElement("li");
       li.className = "jobrow health-card";
       li.dataset.jobId = j.id;
+      const sourceFiles = Array.isArray(j.files) ? j.files : [];
+      const firstSource = sourceFiles[0] || {};
+      const showSource = sourceFiles.length > 0
+        && !(sourceFiles.length === 1 && firstSource.path
+             && firstSource.path === j.review_path);
+      const sourceBase = "/api/review/" + encodeURIComponent(j.id)
+        + "/source-audio/";
+      const lastSourceIndex = sourceFiles.length - 1;
+      const sourceBlock = showSource
+        ? "<div class='listen' data-listen='source'>"
+          + "<div class='listen-label'>Source file</div>"
+          + "<audio controls preload='metadata' data-source-index='0' src='"
+          + sourceBase + "0'></audio>"
+          + (sourceFiles.length > 1
+            ? "<audio controls preload='metadata' class='hidden' "
+              + "data-source-index='" + lastSourceIndex + "' src='"
+              + sourceBase + lastSourceIndex + "'></audio>"
+            : "")
+          + "<div class='row'><button class='secondary' data-hear-start='1' disabled>▶ Hear the start</button>"
+          + "<button class='secondary' data-hear-end='1' disabled>▶ Hear the end</button></div>"
+          + "<div class='meta-line listen-err hidden'>Couldn't load audio.</div></div>"
+        : "";
       li.innerHTML = "<span class='filename'>" + esc(title) + "</span> "
         + "<span class='badge needs_health_review'>" + esc(verdict) + "</span>"
         + "<div class='meta-line'>Expected <strong>" + esc(h.expected_total || "?")
@@ -904,10 +926,13 @@
         + "<div class='banner warn'><strong>Health check:</strong><ul>"
         + ((h.diagnoses || ["No details in this report."]).map((d) => "<li>" + esc(d) + "</li>").join("")) + "</ul></div>"
         + healthTable(h)
-        + "<div class='listen'><audio controls preload='metadata' src='/api/review/" + encodeURIComponent(j.id) + "/audio'></audio>"
+        + "<div class='listen' data-listen='new'>"
+        + "<div class='listen-label'>New file</div>"
+        + "<audio controls preload='metadata' src='/api/review/" + encodeURIComponent(j.id) + "/audio'></audio>"
         + "<div class='row'><button class='secondary' data-hear-start='1' disabled>▶ Hear the start</button>"
         + "<button class='secondary' data-hear-end='1' disabled>▶ Hear the end</button></div>"
         + "<div class='meta-line listen-err hidden'>Couldn't load audio.</div></div>"
+        + sourceBlock
         + "<div class='row'><button data-approve='1'>✓ Approve</button>"
         + "<button class='danger' data-reject='1'>🗑 Reject</button>"
         + "<button class='secondary' data-rerun='1'>↻ Re-run</button></div>";
@@ -918,13 +943,55 @@
         if (rdata && rdata.ok) { $("review-msg").textContent = "✓ Re-run: " + (rdata.health.verdict || "?").toUpperCase() + " — still held."; loadReview(); loadHealth(); }
         else $("review-msg").textContent = "✕ Re-run failed: " + ((rdata && rdata.error) || "unknown error");
       });
-      const audioEl = li.querySelector("audio");
-      const startBtn = li.querySelector("[data-hear-start]");
-      const endBtn = li.querySelector("[data-hear-end]");
-      audioEl.addEventListener("loadedmetadata", () => { startBtn.disabled = false; endBtn.disabled = false; });
-      audioEl.addEventListener("error", () => { li.querySelector(".listen-err").classList.remove("hidden"); });
-      startBtn.addEventListener("click", () => { audioEl.currentTime = 0; audioEl.play(); });
-      endBtn.addEventListener("click", () => { audioEl.currentTime = Math.max(0, (audioEl.duration || 0) - 30); audioEl.play(); });
+      const pauseOtherAudio = (current) => {
+        li.querySelectorAll("audio").forEach((audio) => {
+          if (audio !== current && !audio.paused) audio.pause();
+        });
+      };
+      const wireListen = (block, startAudio, endAudio) => {
+        if (!block || !startAudio || !endAudio) return;
+        const startBtn = block.querySelector("[data-hear-start]");
+        const endBtn = block.querySelector("[data-hear-end]");
+        const errorEl = block.querySelector(".listen-err");
+        const playFrom = (audio, fromEnd) => {
+          pauseOtherAudio(audio);
+          [startAudio, endAudio].forEach((candidate) => {
+            candidate.classList.toggle("hidden", candidate !== audio);
+          });
+          audio.currentTime = fromEnd
+            ? Math.max(0, (audio.duration || 0) - 30) : 0;
+          const playing = audio.play();
+          if (playing && playing.catch) {
+            playing.catch(() => errorEl.classList.remove("hidden"));
+          }
+        };
+        startAudio.addEventListener("loadedmetadata", () => {
+          startBtn.disabled = false;
+          if (startAudio === endAudio) endBtn.disabled = false;
+        });
+        if (endAudio !== startAudio) {
+          endAudio.addEventListener("loadedmetadata", () => {
+            endBtn.disabled = false;
+          });
+        }
+        [startAudio, endAudio].forEach((audio) => {
+          audio.addEventListener("play", () => pauseOtherAudio(audio));
+          audio.addEventListener("error", () => {
+            errorEl.classList.remove("hidden");
+          });
+        });
+        startBtn.addEventListener("click", () => playFrom(startAudio, false));
+        endBtn.addEventListener("click", () => playFrom(endAudio, true));
+      };
+      const newBlock = li.querySelector("[data-listen='new']");
+      const newAudio = newBlock.querySelector("audio");
+      wireListen(newBlock, newAudio, newAudio);
+      const sourceBlockEl = li.querySelector("[data-listen='source']");
+      if (sourceBlockEl) {
+        const sourceAudios = sourceBlockEl.querySelectorAll("audio");
+        wireListen(sourceBlockEl, sourceAudios[0],
+                   sourceAudios[sourceAudios.length - 1]);
+      }
       list.appendChild(li);
     });
     if (focusJobId) {

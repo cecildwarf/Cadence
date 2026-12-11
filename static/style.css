@@ -69,6 +69,7 @@ label { font-weight: 600; display: block; margin-top: 8px; }
 /* Review-card audio preview: the held file, playable in place so
    the reviewer can hear its beginning and end before deciding. */
 .listen { margin-top: 8px; }
+.listen-label { font-weight: 700; margin-bottom: 6px; }
 .listen audio { width: 100%; display: block; }
 .listen .row { margin-top: 8px; }
 /* Sticky action bar: the process buttons stay pinned to the bottom
