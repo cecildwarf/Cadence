@@ -562,6 +562,31 @@ def list_jobs() -> list[dict]:
     return jobs
 
 
+def _remove_downloaded_cover_temp(path: str | None, job_id: str,
+                                  temp_dir: str) -> None:
+    """Remove a job's downloaded cover from temp, if it is exactly
+    that job's temp file. By the time a runner exits, the cover has
+    been embedded and/or copied beside the output (or into Review
+    for a held book, where Approve reads that copy) — the temp
+    original has no further use in any end state. The exact-path
+    check means a sibling cover from the source folder, which the
+    direct-place path also passes around as ``cover_path``, can
+    never be deleted here."""
+    if not path:
+        return
+    expected = os.path.join(temp_dir, f"{job_id}-cover.jpg")
+    if os.path.normpath(path) != os.path.normpath(expected):
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        flog.log_warn(job_id, "build",
+                      f"Could not remove downloaded cover temp "
+                      f"{path}: {exc}")
+
+
 def fail_job(job: dict, reason: str, stage: str = "build") -> dict:
     """Mark a job FAILED with the exact reason — never generic."""
     job["status"] = "failed"
@@ -3768,6 +3793,7 @@ def _place_direct(job_id: str):
     def _cancelled() -> bool:
         return _is_cancel_requested(job_id)
 
+    downloaded_cover_path = None
     try:
         if _cancelled():
             _mark_cancelled(job_id, "Cancel requested before placing started.")
@@ -3847,6 +3873,7 @@ def _place_direct(job_id: str):
                 resp = requests.get(meta["cover_url"], timeout=30)
                 resp.raise_for_status()
                 cover_path = os.path.join(s["temp_dir"], f"{job_id}-cover.jpg")
+                downloaded_cover_path = cover_path
                 with open(cover_path, "wb") as fh:
                     fh.write(resp.content)
                 _log("build", "INFO",
@@ -3984,6 +4011,9 @@ def _place_direct(job_id: str):
         _progress_cache.pop(job_id, None)
         _log("build", "ERROR", f"Job FAILED: {reason}", outcome="FAIL")
         _refresh_queue_positions()
+    finally:
+        _remove_downloaded_cover_temp(
+            downloaded_cover_path, job_id, s["temp_dir"])
 
 
 def _run_build(job_id: str):
@@ -4000,6 +4030,7 @@ def _run_build(job_id: str):
     def _cancelled() -> bool:
         return _is_cancel_requested(job_id)
 
+    downloaded_cover_path = None
     try:
         if _cancelled():
             _mark_cancelled(job_id, "Cancel requested before the build started.")
@@ -4076,6 +4107,7 @@ def _run_build(job_id: str):
                 resp = requests.get(cover_url, timeout=30)
                 resp.raise_for_status()
                 cover_path = os.path.join(s["temp_dir"], f"{job_id}-cover.jpg")
+                downloaded_cover_path = cover_path
                 os.makedirs(s["temp_dir"], exist_ok=True)
                 with open(cover_path, "wb") as fh:
                     fh.write(resp.content)
@@ -4281,6 +4313,9 @@ def _run_build(job_id: str):
         _progress_cache.pop(job_id, None)
         _log("build", "ERROR", f"Job FAILED: {reason}", outcome="FAIL")
         _refresh_queue_positions()
+    finally:
+        _remove_downloaded_cover_temp(
+            downloaded_cover_path, job_id, s["temp_dir"])
 
 
 # ---------------------------------------------------------------------------

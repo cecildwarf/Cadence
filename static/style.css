@@ -126,6 +126,14 @@ li.entry, li.filerow, li.jobrow {
   border-radius: var(--radius); padding: 12px; margin: 8px 0;
 }
 li.filerow.dragging { opacity: .5; border-color: var(--accent2); }
+/* Arriving from a Jobs-tab "Open in Health check" button: the
+   held book's card scrolls into view and glows briefly. Shadow
+   only — no layout shift while it fades. */
+li.health-card { scroll-margin-top: 16px; transition: border-color .3s ease, box-shadow .3s ease; }
+li.health-card.health-focus {
+  border-color: var(--accent2);
+  box-shadow: 0 0 0 2px var(--accent), inset 4px 0 0 var(--accent);
+}
 /* Browse: loose single files sort ahead of the folders and stand
    out — accent border, purple-tinted card, a thick accent bar
    down the left edge — so they read at a glance while scrolling

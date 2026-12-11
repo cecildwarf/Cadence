@@ -179,7 +179,7 @@ def test_range_request_returns_206_with_content_range(client, tmp_path):
 
 def test_review_card_has_audio_player_and_hear_buttons():
     js = open(os.path.join(ROOT, "static/app.js")).read()
-    review = js.split("async function loadReview()")[1].split("function fmtAge")[0]
+    review = js.split("async function loadReview(")[1].split("function fmtAge")[0]
     assert "<audio controls preload='metadata'" in review
     assert "/api/review/" in review and "/audio" in review
     assert "Hear the start" in review

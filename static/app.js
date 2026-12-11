@@ -79,12 +79,12 @@
   document.querySelectorAll("nav.tabs button").forEach((b) => {
     b.addEventListener("click", () => showTab(b.dataset.tab));
   });
-  function showTab(name) {
+  function showTab(name, focusJobId) {
     ["browse", "queue", "review", "batch", "cleanup", "job", "jobs", "logs", "settings"].forEach((t) => {
       $("tab-" + t).classList.toggle("hidden", t !== name);
     });
     if (name === "queue") loadQueue();
-    if (name === "review") loadReview();
+    if (name === "review") loadReview(focusJobId);
     if (name === "batch") loadBatchStatus();
     if (name === "cleanup") loadCleanup();
     if (name === "jobs") loadJobs();
@@ -871,10 +871,10 @@
         + "<td><strong>" + esc(c.status) + "</strong>" + (c.note ? "<br><span class='meta-line'>" + esc(c.note) + "</span>" : "") + "</td></tr>").join("")
       + "</tbody></table></div>";
   }
-  async function loadReview() {
+  async function loadReview(focusJobId) {
     loadTempCheck();
     const { data } = await api("/api/review");
-    const list = $("review-list");
+    const list = $("health-list");
     if (!data || !data.ok) {
       $("review-msg").textContent = "✕ Could not load Health check: " + ((data && data.error) || "unknown error");
       list.innerHTML = "";
@@ -891,7 +891,8 @@
       const title = (j.metadata && j.metadata.title) || j.folder;
       const verdict = (h.verdict || "unknown").toUpperCase();
       const li = document.createElement("li");
-      li.className = "jobrow";
+      li.className = "jobrow health-card";
+      li.dataset.jobId = j.id;
       li.innerHTML = "<span class='filename'>" + esc(title) + "</span> "
         + "<span class='badge needs_health_review'>" + esc(verdict) + "</span>"
         + "<div class='meta-line'>Expected <strong>" + esc(h.expected_total || "?")
@@ -926,6 +927,15 @@
       endBtn.addEventListener("click", () => { audioEl.currentTime = Math.max(0, (audioEl.duration || 0) - 30); audioEl.play(); });
       list.appendChild(li);
     });
+    if (focusJobId) {
+      const card = Array.from(list.querySelectorAll(".health-card"))
+        .find((el) => el.dataset.jobId === focusJobId);
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        card.classList.add("health-focus");
+        setTimeout(() => card.classList.remove("health-focus"), 2400);
+      }
+    }
   }
   function fmtAge(sec) {
     sec = Math.max(0, Math.round(sec || 0));
@@ -1663,7 +1673,7 @@
               : "<button class='danger' data-clear='1'>✕ Clear</button>") + "</div>";
       li.querySelector("button.secondary").addEventListener("click", () => { currentJob = j; showTab("job"); renderJob(); });
       const reviewBtn = li.querySelector("[data-review]");
-      if (reviewBtn) reviewBtn.addEventListener("click", () => showTab("review"));
+      if (reviewBtn) reviewBtn.addEventListener("click", () => showTab("review", j.id));
       const cancelBtn = li.querySelector("[data-cancel]");
       if (cancelBtn) cancelBtn.addEventListener("click", async () => {
         await api("/api/queue/" + j.id + "/cancel", { method: "POST" });
